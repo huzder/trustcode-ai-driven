@@ -1,0 +1,11 @@
+{
+    "sqltools.useNodeRuntime": true,
+    "sqltools.connections": [
+        {
+            "previewLimit": 50,
+            "driver": "SQLite",
+            "database": "${workspaceFolder:trustcode-ai-driven}/.ai/.cache/lock.sqlite3",
+            "name": "locks"
+        }
+    ]
+}

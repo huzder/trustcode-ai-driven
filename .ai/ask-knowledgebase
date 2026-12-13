@@ -1,0 +1,8 @@
+#!/usr/bin/env python3
+from knowledge import run_ask
+from skill_runtime import run_cli
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_cli("ask_knowledgebase", run_ask, "Ответить на вопрос по базе знаний проекта.",
+                             output=3500, read_only=True))

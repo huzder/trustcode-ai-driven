@@ -1,0 +1,713 @@
+import io
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import call, patch
+from urllib.error import HTTPError
+
+import code_generation
+import skill_runtime
+from code_generation import Repository, VerificationError, run_code, verify
+from knowledge import (INITIAL_INGEST, apply_ingest, ingest_schema, read_knowledge, run_ask, run_process, run_reveal,
+                       source_kind, static_outline, write_knowledge)
+from skill_runtime import Codex, Documents, OpenAIHTTPError, Responses, SkillError, atomic_write, fingerprint, json_bytes, validate
+from specifications import SELECTION, SPEC, knowledge_hash, run_specifications, spec_context, spec_schema
+
+
+PROMPTS = Path(__file__).resolve().parent / "prompts"
+
+
+def addition(text, *, feature="booking", category="requirements", line=1, **fields):
+    return {"feature": feature, "category": category, "text": text,
+            "evidence": [{"first": line, "last": line}], "delegated": False, **fields}
+
+
+class SkillsTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        self.cache = self.root / "cache"
+        self.client = Responses(PROMPTS, self.cache, backend="api")
+        self.args = SimpleNamespace(kind="auto")
+
+    def docs(self):
+        return Documents(self.root, self.cache)
+
+    def test_partial_resolution_and_conflict_preserve_sources(self):
+        draft = {"additions": [addition("Limit is 4"), addition("Timezone and ordering?", category="open")]}
+        validate(draft, INITIAL_INGEST)
+        original = apply_ingest(draft, {}, "contract.md", "original", 1, 1, "text")
+        limit = next(key for key, item in original.items() if item["category"] == "requirements")
+        open_id = next(key for key, item in original.items() if item["category"] == "open")
+        draft = {"additions": [addition("Timezone UTC", links=[])],
+                 "merges": [{"target": limit, "evidence": [{"first": 1, "last": 1}], "links": []}],
+                 "conflicts": [{"feature": "booking", "text": "Limit is 5", "category": "requirements", "links": [],
+                                "question": "Limit 4 or 5?", "target": limit, "evidence": [{"first": 1, "last": 1}]}],
+                 "resolutions": [{"target": open_id, "via": [{"group": "additions", "index": 0}], "remaining": "Ordering?"}]}
+        schema = ingest_schema(original)
+        validate(draft, schema)
+        invalid = {**draft, "conflicts": [{**draft["conflicts"][0], "target": open_id}]}
+        with self.assertRaisesRegex(SkillError, r"conflicts\[0\]\.target"):
+            validate(invalid, schema)
+        result = apply_ingest(draft, original, "notice.md", "delta", 1, 1, "text")
+        self.assertEqual(result[limit]["text"], "Limit is 4")
+        self.assertEqual(len(result[limit]["sources"]), 2)
+        self.assertEqual(result[open_id]["remaining"], "Ordering?")
+        self.assertEqual(result[result[open_id]["resolved_by"][0]]["text"], "Timezone UTC")
+        conflicts = [item for item in result.values() if item["remaining"] == "Limit 4 or 5?"]
+        self.assertEqual(conflicts[0]["links"], [limit])
+        self.assertIn("Limit is 5", conflicts[0]["text"])
+
+    def test_incremental_requirements_can_narrow_a_delegated_schema_decision(self):
+        previous = apply_ingest({"additions": [
+            addition("При изменении схемы добавь миграцию.", feature="database-initialization"),
+            addition("Менять ли схему базы данных?", feature="database-initialization", category="open", delegated=True),
+        ]}, {}, "assignment.md", "baseline", 1, 1, "text")
+        confirmed = next(item["id"] for item in previous.values() if item["category"] == "requirements")
+        question = next(item["id"] for item in previous.values() if item["category"] == "open")
+        only_question = {question: previous[question]}
+        self.assertNotIn("conflicts", ingest_schema(only_question)["properties"])
+        write_knowledge(self.docs(), {}, previous)
+        norms = ("Для реализации функционала применять подход MediatR.",
+                 "Для инфраструктурного и общего функционала использовать filters и middlewares ASP.NET Core, когда уместно.",
+                 "Самостоятельно не изменять схему базы данных.")
+        response = {"additions": [addition(text, feature="global", category="global", links=links) for text, links in
+                                  zip(norms, ([], [], [question, confirmed]))],
+                    "merges": [], "conflicts": [], "resolutions": [
+                        {"target": question, "via": [{"group": "additions", "index": 2}], "remaining": ""}]}
+
+        def model(body, *, report_usage=None):
+            schema = json.loads(body)["text"]["format"]["schema"]
+            self.assertEqual(schema["properties"]["conflicts"]["items"]["properties"]["target"]["enum"], [confirmed])
+            return response
+
+        source = ("inline", "при реализации функционала следует применять Mediatr подход, для инфраструктурного и общего "
+                            "функционала используй подходы aspnetcore - filters/middlewares и тд когда уместно, "
+                            "самостоятельно не изменяй схему базы данных")
+        with patch.object(Responses, "request", side_effect=model) as api, redirect_stdout(io.StringIO()):
+            run_process(self.client, self.docs(), source, self.args)
+            api.assert_called_once()
+        updated = read_knowledge(self.docs())
+        self.assertEqual(updated[confirmed], previous[confirmed])
+        self.assertEqual(updated[question]["remaining"], "")
+        self.assertEqual({item["text"] for item in updated.values() if item["category"] == "global"}, set(norms))
+        self.assertEqual({item["id"] for item in updated.values() if item["category"] == "open"}, {question})
+        _, schedule = spec_context(updated, "schedule", ("schedule",))
+        self.assertTrue(all(text in {item["text"] for item in schedule.values()} for text in norms))
+
+    def test_rejects_claim_without_line_and_question_as_fact(self):
+        draft = {"additions": [addition("A", line=7)]}
+        with self.assertRaisesRegex(SkillError, "диапазон"):
+            apply_ingest(draft, {}, "source", "digest", 1, 6, "text")
+        with self.assertRaisesRegex(SkillError, "Открытый вопрос"):
+            apply_ingest({"additions": [addition("A")]}, {}, "source", "digest", 1, 1, "composite",
+                         [{"kind": "question", "premises": []}])
+
+    def test_first_document_can_add_open_questions_and_merge_its_later_blocks(self):
+        first = {"additions": [addition("Limit is 4"), addition("How are ties sorted?", category="open")]}
+
+        def model(body, *, report_usage=None):
+            request = json.loads(body)
+            knowledge = json.loads(request["input"][1]["content"])["knowledge"]
+            schema = request["text"]["format"]["schema"]
+            self.assertFalse((self.root / "docs").exists())
+            if not knowledge:
+                self.assertEqual(schema, INITIAL_INGEST)
+                invalid = {"additions": [addition("Tie order?", category="open", question="Tie order?")]}
+                with self.assertRaisesRegex(SkillError, r"additions\[0\].*поля"):
+                    validate(invalid, schema)
+                return first
+            target = next(item["id"] for item in knowledge if item["category"] == "requirements")
+            self.assertEqual(schema["properties"]["conflicts"]["items"]["properties"]["target"]["enum"], [target])
+            return {"additions": [], "conflicts": [], "resolutions": [],
+                    "merges": [{"target": target, "links": [], "evidence": [{"first": 2, "last": 2}]}]}
+
+        client = Responses(PROMPTS, self.cache, backend="api", max_output=700)
+        source = ("contract.md", "Limit is four. " + "A" * 710 + "\nMax four. " + "B" * 710)
+        with patch.object(Responses, "request", side_effect=model) as api, redirect_stdout(io.StringIO()):
+            run_process(client, self.docs(), source, self.args)
+            self.assertEqual(api.call_count, 2)
+        items = read_knowledge(self.docs()).values()
+        limit = next(item for item in items if item["category"] == "requirements")
+        question = next(item for item in items if item["category"] == "open")
+        self.assertEqual([source["first"] for source in limit["sources"]], [1, 2])
+        self.assertEqual(question["remaining"], "How are ties sorted?")
+
+    def test_openai_response_format_and_cache(self):
+        result = {"features": ["booking"], "reason": "selected"}
+        reply = {"status": "completed", "output": [{"type": "reasoning"}, {"type": "message", "content": [
+            {"type": "output_text", "text": json.dumps(result)}]}],
+            "usage": {"input_tokens": 211, "input_tokens_details": {"cached_tokens": 105}, "output_tokens": 43}}
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "mock-key"}), patch.object(skill_runtime, "urlopen") as send, \
+                redirect_stderr(io.StringIO()) as logs:
+            send.return_value = io.BytesIO(json_bytes(reply))
+            self.assertEqual(self.client.ask("generate_code", SELECTION, {"phase": "select"}, dict.copy), result)
+            recorded, = (self.cache / "request").glob("*.json")
+            recorded.unlink()
+            self.assertEqual(self.client.ask("generate_code", SELECTION, {"phase": "select"}, dict.copy), result)
+            send.assert_called_once()
+            request = send.call_args.args[0]
+            payload = json.loads(request.data)
+            self.assertEqual(request.full_url, "https://api.openai.com/v1/responses")
+            self.assertEqual(payload["model"], "gpt-6.2-sol")
+            self.assertEqual(payload["reasoning"], {"effort": "low"})
+            self.assertIs(payload["store"], False)
+            self.assertIs(payload["text"]["format"]["strict"], True)
+            self.assertEqual(payload["input"][0]["role"], "developer")
+            self.assertNotIn("temperature", payload)
+        response_path = self.client.response_path(payload, "api")
+        request_path = self.cache / "request" / response_path.name
+        self.assertEqual(json.loads(request_path.read_bytes()), payload)
+        self.assertEqual(json.loads(response_path.read_bytes()), result)
+        self.assertNotIn(b"mock-key", request_path.read_bytes())
+        self.assertEqual(logs.getvalue().splitlines(), [
+            f"OpenAI: вход 211, кэш 105, выход 43 токенов -> {request_path.resolve()} {response_path.resolve()}",
+            f"OpenAI: локальный кэш -> {request_path.resolve()} {response_path.resolve()}",
+        ])
+
+    def test_auto_falls_back_to_codex_once_after_credit_exhaustion(self):
+        client = Responses(PROMPTS, self.cache, backend="auto")
+        answer = {"features": ["booking"], "reason": "selected"}
+        error = HTTPError("https://api.openai.com/v1/responses", 429, "Too Many Requests", {},
+                          io.BytesIO(json_bytes({"error": {"code": "credit_balance_exhausted"}})))
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "mock-key"}), patch.object(skill_runtime, "urlopen", side_effect=error) as api, \
+                patch.object(Codex, "request", return_value=answer) as codex, redirect_stderr(io.StringIO()):
+            first = {"phase": "select", "request": "A"}
+            second = {"phase": "select", "request": "B"}
+            self.assertEqual(client.ask("generate_code", SELECTION, first, dict.copy), answer)
+            self.assertEqual(client.ask("generate_code", SELECTION, second, dict.copy), answer)
+            self.assertEqual(Responses(PROMPTS, self.cache, backend="codex").ask("generate_code", SELECTION, first, dict.copy), answer)
+            self.assertEqual(codex.call_count, 2)
+            api.assert_called_once()
+
+    def test_api_only_preserves_credit_exhaustion_error(self):
+        failure = OpenAIHTTPError(429, "credit_balance_exhausted")
+        with patch.object(Responses, "request", side_effect=failure), patch.object(Codex, "request") as codex:
+            with self.assertRaisesRegex(SkillError, "credit_balance_exhausted"):
+                self.client.ask("generate_code", SELECTION, {"phase": "select"}, dict.copy)
+            codex.assert_not_called()
+
+    def test_auto_without_api_key_uses_codex_directly(self):
+        answer = {"features": ["booking"], "reason": "selected"}
+        client = Responses(PROMPTS, self.cache)
+        with patch.dict(os.environ, {"OPENAI_API_KEY": ""}), patch.object(Responses, "request") as api, \
+                patch.object(Codex, "request", return_value=answer) as codex:
+            self.assertEqual(client.ask("generate_code", SELECTION, {"phase": "select"}, dict.copy), answer)
+            codex.assert_called_once()
+            api.assert_not_called()
+
+    def test_codex_backend_sends_only_stdin_and_uses_isolated_profile(self):
+        answer = {"features": ["booking"], "reason": "selected"}
+        context = {"phase": "select", "request": "synthetic question"}
+        visited = []
+
+        def run(args, directory, env, *, data=None, timeout=15):
+            visited.append(directory)
+            self.assertTrue(directory.is_dir())
+            self.assertFalse(directory.is_relative_to(self.root))
+            self.assertNotIn("OPENAI_API_KEY", env)
+            self.assertNotIn("CODEX_THREAD_ID", env)
+            if args[-2:] == ["login", "status"]:
+                self.assertIsNone(data)
+                return subprocess.CompletedProcess(args, 0, b"", b"Logged in using ChatGPT\n")
+            self.assertEqual(timeout, 600)
+            self.assertEqual(data, json.dumps(context, separators=(",", ":"), sort_keys=True).encode())
+            self.assertIn("--ephemeral", args)
+            self.assertIn('default_permissions="skill-readonly"', args)
+            self.assertIn('permissions.skill-readonly.network.enabled=false', args)
+            self.assertIn("shell_tool", args)
+            self.assertIn("--ignore-user-config", args)
+            self.assertEqual(args[args.index("--cd") + 1], str(directory))
+            schema = Path(args[args.index("--output-schema") + 1])
+            self.assertEqual(json.loads(schema.read_bytes()), SELECTION)
+            Path(args[args.index("--output-last-message") + 1]).write_bytes(json_bytes(answer))
+            event = json.dumps({
+                "type": "turn.completed", "usage": {"input_tokens": 9719, "cached_input_tokens": 0, "output_tokens": 2511},
+            })
+            return subprocess.CompletedProcess(args, 0, event.encode() + b"\n", b"")
+
+        client = Responses(PROMPTS, self.cache, backend="codex", codex_timeout=600)
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "mock-key", "CODEX_THREAD_ID": "parent"}), \
+                patch.object(skill_runtime.shutil, "which", return_value="/fake/codex"), patch.object(Codex, "run", side_effect=run), \
+                patch.object(Responses, "request") as api, redirect_stderr(io.StringIO()) as logs:
+            self.assertEqual(client.ask("generate_code", SELECTION, context, dict.copy), answer)
+            self.assertEqual(client.ask("generate_code", SELECTION, context, dict.copy), answer)
+            self.assertEqual(len(visited), 2)
+            api.assert_not_called()
+        self.assertEqual(visited[0], visited[1])
+        self.assertFalse(visited[0].exists())
+        response_path, = (self.cache / "responses").glob("codex-*.json")
+        request_path = self.cache / "request" / response_path.name
+        request = json.loads(request_path.read_bytes())
+        self.assertEqual(json.loads(request["input"][1]["content"]), context)
+        self.assertEqual(json.loads(response_path.read_bytes()), answer)
+        self.assertEqual(logs.getvalue().splitlines(), [
+            f"Codex: вход 9719, кэш 0, выход 2511 токенов -> {request_path.resolve()} {response_path.resolve()}",
+            f"Codex: локальный кэш -> {request_path.resolve()} {response_path.resolve()}",
+        ])
+
+    def test_codex_reports_progress_without_resending_input(self):
+        args = ["codex", "exec", "-"]
+        with patch.object(subprocess, "Popen") as spawn, \
+                patch.object(skill_runtime.time, "monotonic", side_effect=[0, 0, 60, 60]), \
+                redirect_stderr(io.StringIO()) as logs:
+            process = spawn.return_value.__enter__.return_value
+            process.returncode = 0
+            process.communicate.side_effect = [subprocess.TimeoutExpired(args, 60), (b"answer", b"")]
+            result = Codex.run(args, self.root, {}, data=b"question", timeout=90)
+        self.assertEqual(result.stdout, b"answer")
+        self.assertEqual(process.communicate.call_args_list, [call(b"question", timeout=60), call(None, timeout=30)])
+        self.assertIn("выполняется 60 с.", logs.getvalue())
+
+    def test_rejected_reply_is_traceable_and_not_reused(self):
+        client = Responses(PROMPTS, self.cache, backend="codex")
+        invalid = {"features": "booking", "reason": "wrong shape"}
+        valid = {"features": ["booking"], "reason": "selected"}
+        context = {"phase": "select"}
+
+        def model(payload, *, report_usage):
+            report_usage(120, 20, 15)
+            if (self.cache / "failures").exists():
+                return valid
+            return invalid
+
+        with patch.object(Codex, "request", side_effect=model) as provider, redirect_stderr(io.StringIO()) as logs:
+            with self.assertRaisesRegex(SkillError, "features"):
+                client.ask("generate_code", SELECTION, context, dict.copy)
+            self.assertEqual(list((self.cache / "responses").glob("*.json")), [])
+            rejected, = (self.cache / "failures").glob("codex-*.json")
+            self.assertEqual(json.loads(rejected.read_bytes()), invalid)
+            self.assertEqual(client.ask("generate_code", SELECTION, context, dict.copy), valid)
+            self.assertEqual(provider.call_count, 2)
+        response_path = self.cache / "responses" / rejected.name
+        request_path = self.cache / "request" / rejected.name
+        self.assertEqual(json.loads(response_path.read_bytes()), valid)
+        self.assertIn(f"ответ отклонён -> {request_path.resolve()} {rejected.resolve()}", logs.getvalue())
+
+    def test_static_code_evidence_cannot_change_a_business_contract(self):
+        source = "def reserve(limit):\n    return limit - 1\n"
+        self.assertEqual(source_kind("inline", source, "auto"), "code")
+        self.assertEqual(static_outline("inline", source, source.splitlines()), {1: "reserve"})
+        with self.assertRaisesRegex(SkillError, "Статический анализ"):
+            apply_ingest({"additions": [addition("New contract")]}, {}, "source.py", "digest", 1, 2, "code")
+
+    def test_publication_resumes_after_partial_write(self):
+        docs = self.docs()
+        first = "docs/business/index.json"
+        second = "docs/open/index.json"
+        old = [{"old": True}]
+        new = [{"new": True}]
+        atomic_write(self.root / first, json_bytes(new))
+        atomic_write(self.root / second, json_bytes(old))
+        atomic_write(docs.journal, json_bytes({first: {"before": None, "value": new},
+                                             second: {"before": fingerprint(json_bytes(old)), "value": new}}))
+        reader = Documents(self.root, self.cache, read_only=True)
+        reader.recover()
+        self.assertEqual(reader.load(second), new)
+        self.assertEqual((self.root / second).read_bytes(), json_bytes(old))
+        self.assertTrue(docs.journal.exists())
+        docs.recover()
+        self.assertEqual(docs.load(second), new)
+        self.assertFalse(docs.journal.exists())
+
+    def test_ask_outputs_a_grounded_read_only_answer_and_caches_it(self):
+        records = apply_ingest({"additions": [addition("GET /schedule не требует Idempotency-Key.", feature="schedule")]},
+                               {}, "contract.md", "original", 1, 1, "text")
+        write_knowledge(self.docs(), {}, records)
+        index = self.root / "docs/requirements/index.json"
+        original = index.read_bytes()
+        question = "У каких эндпоинтов нет обязательного ключа идемпотентности?"
+        answer = "- `GET /schedule` — посмотреть расписание."
+
+        def model(body, *, report_usage=None):
+            request = json.loads(body)
+            context = json.loads(request["input"][1]["content"])
+            self.assertEqual(request["text"]["format"]["name"], "ask_knowledgebase")
+            self.assertEqual(context["question"], question)
+            self.assertEqual(context["knowledge"][0]["text"], "GET /schedule не требует Idempotency-Key.")
+            self.assertNotIn("sources", context["knowledge"][0])
+            return {"answer": answer, "status": "answered", "knowledge": [next(iter(records))]}
+
+        output = io.StringIO()
+        with patch.object(Responses, "request", side_effect=model) as api, redirect_stdout(output):
+            for _ in range(2):
+                run_ask(self.client, Documents(self.root, self.cache, read_only=True), ("inline", question), self.args)
+            api.assert_called_once()
+        self.assertEqual(output.getvalue(), f"{answer}\n\nИсточники в базе\n- docs/requirements/index.json\n" * 2)
+        self.assertEqual(index.read_bytes(), original)
+
+    def test_ask_avoids_a_request_for_an_empty_base_and_rejects_unknown_references(self):
+        question = ("inline", "Как устроено расписание?")
+        with patch.object(Responses, "request") as api, redirect_stdout(io.StringIO()) as output:
+            run_ask(self.client, self.docs(), question, self.args)
+            api.assert_not_called()
+            self.assertIn("База знаний пуста", output.getvalue())
+
+        records = apply_ingest({"additions": [addition("Расписание возвращается по страницам.")]}, {},
+                               "contract.md", "original", 1, 1, "text")
+        write_knowledge(self.docs(), {}, records)
+        invented = {"answer": "Полностью готово.", "status": "answered", "knowledge": ["k-unknown"]}
+        with patch.object(Responses, "request", return_value=invented), self.assertRaisesRegex(SkillError, "k-unknown"):
+            run_ask(self.client, self.docs(), question, self.args)
+
+    def test_spec_schema_only_allows_knowledge_and_questions_in_scope(self):
+        known = {
+            "k-schedule": {"category": "requirements"},
+            "k-choice": {"category": "open", "delegated": True, "remaining": "Choose the order."},
+            "k-question": {"category": "open", "delegated": False, "remaining": "Who has access?"},
+            "k-closed": {"category": "open", "delegated": True, "remaining": ""},
+        }
+        schema = spec_schema(known, "schedule", ("booking", "schedule"))
+        result = {"title": "Schedule", "summary": "Read the schedule", "dependencies": ["booking"], "gaps": [],
+                  "contracts": [{"name": "GET /schedule", "inputs": [], "outcomes": ["200"], "knowledge": ["k-schedule"]}],
+                  "rules": [{"behavior": "Sort the list", "knowledge": ["k-schedule"]}],
+                  "scenarios": [{"id": "list", "given": [], "when": "Request the schedule", "then": ["200"],
+                                 "knowledge": ["k-schedule"]}],
+                  "decisions": [{"open_id": "k-choice", "choice": "By date", "rationale": "Stable order"}]}
+        validate(result, schema)
+        for section in ("contracts", "rules", "scenarios"):
+            for identifier in ("k-e6ad-placeholder", "k-question"):
+                invalid = {**result, section: [{**result[section][0], "knowledge": [identifier]}]}
+                with self.subTest(section=section, identifier=identifier), self.assertRaisesRegex(SkillError, "knowledge"):
+                    validate(invalid, schema)
+        with self.assertRaisesRegex(SkillError, "open_id"):
+            validate({**result, "decisions": [{**result["decisions"][0], "open_id": "k-closed"}]}, schema)
+        with self.assertRaisesRegex(SkillError, "dependencies"):
+            validate({**result, "dependencies": ["schedule"]}, schema)
+
+    def test_spec_reuses_valid_legacy_cache_and_regenerates_invalid_references(self):
+        scopes = ("booking", "schedule")
+        records = apply_ingest({"additions": [addition(f"{feature} returns 200", feature=feature) for feature in scopes]},
+                               {}, "requirements.md", "origin", 1, 1, "text")
+        write_knowledge(self.docs(), {}, records)
+        ids = {item["feature"]: key for key, item in records.items()}
+
+        def spec(feature, key):
+            return {"title": feature, "summary": feature, "dependencies": [], "decisions": [], "gaps": [], "rules": [],
+                    "contracts": [{"name": feature, "inputs": [], "outcomes": ["200"], "knowledge": [key]}],
+                    "scenarios": [{"id": "works", "given": [], "when": "Make a request", "then": ["200"], "knowledge": [key]}]}
+
+        legacy = [spec("booking", ids["booking"]), spec("schedule", "k-e6ad-placeholder")]
+        with patch.object(Responses, "request", side_effect=legacy):
+            for feature in scopes:
+                context, _ = spec_context(records, feature, scopes)
+                self.client.ask("generate_specifications", SPEC, {"phase": "specify", **context}, dict.copy)
+
+        def regenerate(body, *, report_usage=None):
+            payload = json.loads(body)
+            self.assertEqual(json.loads(payload["input"][1]["content"])["feature"], "schedule")
+            self.assertEqual(payload["text"]["format"]["schema"]["$defs"]["knowledge_id"]["enum"], [ids["schedule"]])
+            return spec("schedule", ids["schedule"])
+
+        with patch.object(Responses, "request", side_effect=regenerate) as api, redirect_stdout(io.StringIO()):
+            run_specifications(self.client, self.docs(), ("inline", ""), self.args)
+            api.assert_called_once()
+        for feature in scopes:
+            stored = self.docs().load(f"docs/specifications/{feature}.json")
+            self.assertEqual(stored["spec"], spec(feature, ids[feature]))
+
+    def test_specification_request_in_natural_language_selects_one_matching_function(self):
+        requested = "создай спецификацию на расчет загруженности залов"
+        knowledge = apply_ingest({"additions": [
+            addition("`GET /analytics/load` возвращает загруженность залов по дням.", feature="analytics-load"),
+            addition("В API есть расписание занятий и расчёт загруженности залов.", feature="enrollment-api", category="planned"),
+            addition("`GET /schedule` возвращает расписание для выбранного зала.", feature="schedule"),
+        ]}, {}, "requirements.md", "origin", 1, 1, "text")
+        write_knowledge(self.docs(), {}, knowledge)
+        analytics_id = next(key for key, item in knowledge.items() if item["feature"] == "analytics-load")
+
+        def model(body, *, report_usage=None):
+            payload = json.loads(body)
+            result_format = payload["text"]["format"]
+            context = json.loads(payload["input"][1]["content"])
+            if result_format["name"] == "select_specifications":
+                self.assertEqual(context["request"], requested)
+                self.assertEqual(result_format["schema"]["properties"]["features"]["items"]["enum"],
+                                 ["analytics-load", "enrollment-api", "schedule"])
+                catalog = {entry["feature"]: entry for entry in context["catalog"]}
+                self.assertEqual(catalog["analytics-load"]["entrypoints"], ["GET /analytics/load"])
+                return {"features": ["analytics-load"], "reason": "Запрошена загруженность залов."}
+            self.assertEqual(result_format["name"], "generate_specifications")
+            self.assertEqual(context["feature"], "analytics-load")
+            return {"title": "Загруженность залов", "summary": "Подсчёт загруженности", "dependencies": [], "rules": [],
+                    "decisions": [], "gaps": [], "contracts": [{"name": "GET /analytics/load", "inputs": [],
+                                                                "outcomes": ["200"], "knowledge": [analytics_id]}],
+                    "scenarios": [{"id": "load-by-day", "given": [], "when": "Запросить загруженность",
+                                   "then": ["Получена сводка по дням"], "knowledge": [analytics_id]}]}
+
+        with patch.object(Responses, "request", side_effect=model) as api, redirect_stdout(io.StringIO()):
+            run_specifications(self.client, self.docs(), ("inline", requested), self.args)
+            self.assertEqual(api.call_count, 2)
+            run_specifications(self.client, self.docs(), ("inline", requested), self.args)
+            run_specifications(self.client, self.docs(), ("inline", "analytics-load"), self.args)
+            self.assertEqual(api.call_count, 2)
+        specs = self.root / "docs/specifications"
+        self.assertEqual([path.name for path in specs.iterdir()], ["analytics-load.json"])
+        stored = self.docs().load("docs/specifications/analytics-load.json")
+        self.assertEqual(stored["spec"]["contracts"][0]["name"], "GET /analytics/load")
+
+    def init_repo(self):
+        repo = Repository(self.root)
+        repo.git("init", "-q")
+        repo.git("config", "user.email", "test@example.com")
+        repo.git("config", "user.name", "Skill Test")
+        (self.root / "WebApi").mkdir()
+        (self.root / "WebApi/Program.cs").write_bytes(b"// base\n")
+        (self.root / "README.md").write_bytes(b"# Before\n")
+        repo.git("add", ".")
+        repo.git("commit", "-qm", "base")
+        (self.root / "README.md").write_bytes(b"# Staged\n")
+        repo.git("add", "README.md")
+        return repo
+
+    def test_pipeline_groups_commits_and_skips_repeat_requests(self):
+        repo = self.init_repo()
+        original_head = repo.head()
+
+        def model(body, *, report_usage=None):
+            request = json.loads(body)
+            role = request["text"]["format"]["name"]
+            data = json.loads(request["input"][1]["content"])
+            if role == "process_requirements":
+                if data["kind"] == "composite":
+                    return {"additions": [addition("Booking changes the free-seat count", links=[])],
+                            "merges": [], "conflicts": [], "resolutions": []}
+                return {"additions": [addition("Booking uses a seat"), addition("Schedule lists free seats", feature="schedule", line=2)]}
+            if role == "reveal_composite_knowledges":
+                return {"findings": [{"feature": "booking", "kind": "entailed", "text": "Booking changes the free-seat count",
+                                      "premises": [item["id"] for item in data["knowledge"]]}]}
+            if role == "generate_specifications":
+                feature = data["feature"]
+                ids = [item["id"] for item in data["knowledge"] if item["feature"] == feature]
+                return {"title": feature, "summary": f"Implement {feature}", "dependencies": [],
+                        "contracts": [{"name": feature, "inputs": [], "outcomes": ["200"], "knowledge": ids}],
+                        "rules": [], "decisions": [], "gaps": [], "scenarios": [
+                            {"id": "works", "given": ["An open class"], "when": "Call API", "then": ["200"], "knowledge": ids}]}
+            if data["phase"] == "select":
+                return {"features": ["schedule", "booking"], "reason": "Both contracts are requested"}
+            feature = data["specifications"][0]["feature"]
+            return {"status": "implement", "summary": f"Implement {feature}", "read": [], "edits": [
+                {"op": "create", "path": f"WebApi/{feature}.cs", "before": "", "after": f"// {feature}\n"},
+                {"op": "create", "path": f"WebApi.Tests/{feature}.cs", "before": "", "after": "void Works() {}\n"}],
+                    "coverage": [{"case": f"{feature}/works", "path": f"WebApi.Tests/{feature}.cs",
+                                  "method": f"WebApi.Tests.{feature}.Works"}], "assumptions": []}
+
+        real_command = code_generation.command
+
+        def command(args, directory, **options):
+            if args[0] != "dotnet":
+                return real_command(args, directory, **options)
+            target = Path(args[-1])
+            target.mkdir()
+            paths = sorted((directory / "WebApi.Tests").glob("*.cs"))
+            definitions = "".join(f'<UnitTest id="{file.stem}"><TestMethod className="WebApi.Tests.{file.stem}" '
+                                  f'name="Works"/></UnitTest>' for file in paths)
+            results = "".join(f'<UnitTestResult testId="{file.stem}" outcome="Passed"/>' for file in paths)
+            (target / "results.trx").write_text(f"<TestRun>{definitions}{results}</TestRun>", encoding="utf-8")
+            return subprocess.CompletedProcess(args, 0, b"", b"")
+
+        with patch.object(Responses, "request", side_effect=model) as api, patch.object(code_generation, "command", command), \
+                patch.object(code_generation.shutil, "which", return_value="/fake/dotnet"), redirect_stdout(io.StringIO()):
+            source = ("requirements.md", "Booking uses a seat\nSchedule lists free seats")
+            run_process(self.client, self.docs(), source, self.args)
+            run_process(self.client, self.docs(), source, self.args)
+            self.assertEqual(api.call_count, 1)
+            run_reveal(self.client, self.docs(), ("inline", ""), self.args)
+            knowledge = read_knowledge(self.docs())
+            derived = next(item for item in knowledge.values() if item["text"] == "Booking changes the free-seat count")
+            self.assertEqual(len(derived["links"]), 2)
+            self.assertTrue(derived["sources"][0]["label"].startswith("composite:"))
+            run_reveal(self.client, self.docs(), ("inline", ""), self.args)
+            self.assertEqual(api.call_count, 3)
+            run_specifications(self.client, self.docs(), ("inline", ""), self.args)
+            run_specifications(self.client, self.docs(), ("inline", ""), self.args)
+            self.assertEqual(api.call_count, 5)
+            run_code(self.client, self.docs(), ("inline", "Implement booking and schedule"), self.args)
+            run_code(self.client, self.docs(), ("inline", "booking schedule"), self.args)
+            self.assertEqual(api.call_count, 8)
+
+        self.assertEqual(repo.git("rev-list", "--count", f"{original_head}..HEAD").strip(), b"2")
+        self.assertEqual(repo.git("diff", "--cached", "--name-only").strip(), b"README.md")
+        self.assertEqual(repo.git("show", "HEAD:README.md"), b"# Before\n")
+        self.assertIn(b"WebApi.Tests/booking.cs", repo.git("diff", "--name-only", original_head, "HEAD"))
+
+    def test_code_generation_commits_a_draft_with_open_questions_and_gaps(self):
+        repo = self.init_repo()
+        head = repo.head()
+        feature = "analytics-load"
+        records = apply_ingest({"additions": [
+            addition("GET /analytics/load returns grouped totals.", feature=feature),
+            addition("How are duplicate query fields handled?", feature=feature, category="open"),
+        ]}, {}, "contract.md", "origin", 1, 1, "text")
+        write_knowledge(self.docs(), {}, records)
+        requirement = next(key for key, item in records.items() if item["category"] == "requirements")
+        question = next(key for key, item in records.items() if item["category"] == "open")
+        gap = "The minute window is unspecified."
+        context, _ = spec_context(records, feature, [feature])
+        path = self.root / f"docs/specifications/{feature}.json"
+        spec = {"version": 1, "feature": feature, "knowledge_hash": knowledge_hash(context), "generator": "test",
+                "blockers": [question], "spec": {"title": "Load", "summary": "Report room load", "dependencies": [],
+                "rules": [], "decisions": [], "gaps": [gap],
+                "contracts": [{"name": "GET /analytics/load", "inputs": [], "outcomes": ["200"], "knowledge": [requirement]}],
+                "scenarios": [{"id": "grouped-totals", "given": ["A class"], "when": "Get load", "then": ["Totals"],
+                               "knowledge": [requirement]}]}}
+        atomic_write(path, json_bytes(spec))
+        docs_before = {file: file.read_bytes() for file in (self.root / "docs").rglob("*.json")}
+        gap_id = f"{feature}/gap-1"
+        choice = "Use a fixed minute window."
+        question_text = records[question]["remaining"]
+
+        def model(body, *, report_usage=None):
+            request = json.loads(body)
+            data = json.loads(request["input"][1]["content"])
+            if data["phase"] == "select":
+                self.assertEqual(data["catalog"][0]["status"], "draft")
+                return {"features": [feature], "reason": "Analytics route"}
+            self.assertEqual(data["open_questions"], {f"{feature}/{question}": question_text, gap_id: gap})
+            self.assertEqual(data["specifications"], [{"feature": feature, "spec": {
+                "title": "Load", "summary": "Report room load", "dependencies": [], "rules": [], "decisions": [],
+                "contracts": [{"name": "GET /analytics/load", "inputs": [], "outcomes": ["200"]}],
+                "scenarios": [{"id": "grouped-totals", "given": ["A class"], "when": "Get load", "then": ["Totals"]}],
+            }}])
+            allowed = request["text"]["format"]["schema"]["properties"]["assumptions"]["items"]["properties"]["issue"]["enum"]
+            self.assertEqual(set(allowed), {f"{feature}/{question}", gap_id})
+            tests = "namespace WebApi.Tests; class LoadTests { void Totals() {} void Window() {} }\n"
+            return {"status": "implement", "summary": "Report room load", "read": [], "edits": [
+                {"op": "create", "path": "WebApi/Load.cs", "before": "", "after": "class Load {}\n"},
+                {"op": "create", "path": "WebApi.Tests/LoadTests.cs", "before": "", "after": tests}],
+                "coverage": [{"case": f"{feature}/grouped-totals", "path": "WebApi.Tests/LoadTests.cs",
+                              "method": "WebApi.Tests.LoadTests.Totals"},
+                             {"case": f"{feature}/fixed-window", "path": "WebApi.Tests/LoadTests.cs",
+                              "method": "WebApi.Tests.LoadTests.Window"}],
+                "assumptions": [{"issue": gap_id, "choice": choice, "rationale": "This meets the confirmed rate cap."}]}
+
+        source = ("inline", "Реализовать получение загруженности залов")
+        with patch.object(Responses, "request", side_effect=model) as api, patch.object(code_generation, "verify") as tests, \
+                patch.object(code_generation.shutil, "which", return_value="/fake/dotnet"), redirect_stdout(io.StringIO()):
+            run_code(self.client, self.docs(), source, self.args)
+            run_code(self.client, self.docs(), source, self.args)
+            self.assertEqual(api.call_count, 2)
+            tests.assert_called_once()
+            self.assertEqual(tests.call_args.args[2], ["WebApi.Tests.LoadTests.Totals", "WebApi.Tests.LoadTests.Window"])
+        self.assertEqual(repo.git("rev-list", "--count", f"{head}..HEAD").strip(), b"1")
+        self.assertIn(choice, repo.git("log", "-1", "--format=%B").decode())
+        self.assertEqual({file: file.read_bytes() for file in (self.root / "docs").rglob("*.json")}, docs_before)
+
+    def test_draft_without_scenarios_can_add_tests_for_confirmed_behavior(self):
+        result = {"status": "implement", "summary": "Add load report", "read": [], "assumptions": [],
+                  "edits": [{"op": "create", "path": "WebApi.Tests/LoadTests.cs", "before": "", "after": "void Reads() {}\n"}],
+                  "coverage": [{"case": "analytics-load/reads", "path": "WebApi.Tests/LoadTests.cs",
+                                "method": "WebApi.Tests.LoadTests.Reads"}]}
+        issues = {"analytics-load/gap-1": "Ordering on ties is unspecified."}
+        _, patch_set = code_generation.check_delivery(result, self.root, [], {}, set(), issues)
+        self.assertIn("WebApi.Tests/LoadTests.cs", patch_set)
+        with self.assertRaisesRegex(SkillError, "проверить подтверждённое поведение"):
+            code_generation.check_delivery({**result, "coverage": []}, self.root, [], {}, set(), issues)
+
+    def test_code_context_selects_related_entities_and_omits_unrelated_sources(self):
+        files = {"WebApi/Program.cs": "app.Run();", "WebApi/Controllers/AnalyticsController.cs": "class AnalyticsController {}",
+                 "DataAccessLayer/Entities/Class.cs": "class Class { public Enrollment Enrollment { get; set; } }",
+                 "DataAccessLayer/Entities/Enrollment.cs": "class Enrollment {}", "DataAccessLayer/Entities/Room.cs": "class Room {}",
+                 "WebApi/Auth/LoginRequest.cs": "record LoginRequest(string Email, string Password);",
+                 "Common/Caching/RedisCacheService.cs": "class RedisCacheService {}",
+                 "DataAccessLayer/Seeding/DatabaseSeeder.cs": (
+                     "class DatabaseSeeder {\n"
+                     "// unrelated setup\n"
+                     "var enrollment = new Enrollment {\n"
+                     '    Status = "cancelled",\n'
+                     "};\n"
+                     "}\n"
+                 )}
+        for name, body in files.items():
+            atomic_write(self.root / name, body.encode())
+        specs = [{"feature": "analytics-load", "spec": {"contracts": [{"name": "GET /analytics/load",
+                  "inputs": ["roomId"], "outcomes": ["classesCount"]}]}}]
+        selected = code_generation.initial_context(self.root, list(files), specs, max_context=120000)
+        self.assertEqual(selected, code_generation.initial_context(self.root, list(reversed(files)), specs, max_context=120000))
+        self.assertEqual(set(selected), {"WebApi/Program.cs", "WebApi/Controllers/AnalyticsController.cs",
+                                         "DataAccessLayer/Entities/Class.cs", "DataAccessLayer/Entities/Enrollment.cs",
+                                         "DataAccessLayer/Entities/Room.cs"})
+        self.assertEqual(code_generation.seed_references(self.root, sorted(files), selected), {
+            "DataAccessLayer/Seeding/DatabaseSeeder.cs": [
+                "3: var enrollment = new Enrollment {", '4: Status = "cancelled",', "5: };",
+            ],
+        })
+
+    def test_code_rebuilds_followup_and_repair_context(self):
+        feature = "analytics-load"
+        host = "WebApi/Program.cs"
+        controller = "WebApi/Controllers/AnalyticsController.cs"
+        harness = "WebApi.Tests/TestDatabase.cs"
+        seeder = "DataAccessLayer/Seeding/DatabaseSeeder.cs"
+        test_path = "WebApi.Tests/AnalyticsTests.cs"
+        sources = {host: "app.Run();\n", controller: "class AnalyticsController {}\n",
+                   harness: "// fixture\n" * 400, seeder: "// seed\n" * 2100}
+        spec = {"feature": feature, "blockers": [], "spec": {"contracts": [{"name": "GET /analytics/load"}],
+                "rules": [], "scenarios": [{"id": "load"}], "gaps": [], "decisions": []}}
+        calls = []
+
+        def snapshot(temporary, head):
+            for name, body in sources.items():
+                atomic_write(temporary / name, body.encode())
+            return temporary, sorted(sources)
+
+        def model(body, *, report_usage=None):
+            request = json.loads(json.loads(body)["input"][1]["content"])
+            calls.append(request)
+            base = {"status": "implement", "summary": "Report load", "read": [], "edits": [], "coverage": [], "assumptions": []}
+            if len(calls) == 1:
+                self.assertIn(harness, request["files"])
+                self.assertNotIn(seeder, request["files"])
+                return {**base, "status": "need_context", "read": [seeder]}
+            if len(calls) == 2:
+                self.assertEqual(request["files"], {**calls[0]["files"], seeder: sources[seeder]})
+            else:
+                self.assertIn("diagnostic", request)
+                self.assertIn("previous", request)
+                self.assertNotIn(seeder, request["files"])
+            self.assertEqual(request["files"][controller], sources[controller])
+            return {**base, "edits": [
+                        {"op": "replace", "path": controller, "before": "class AnalyticsController {}", "after": "class AnalyticsController { }"},
+                        {"op": "create", "path": test_path, "before": "", "after": "void Reads() {}\n"}],
+                    "coverage": [{"case": f"{feature}/load", "path": test_path, "method": "WebApi.Tests.AnalyticsTests.Reads"}]}
+
+        repo = Repository(self.root)
+        diagnostics = VerificationError("Compilation failed", f"{controller}(1,1): error CS1002: ; expected")
+        with patch.object(repo, "snapshot", side_effect=snapshot), patch.object(repo, "check_target"), \
+                patch.object(repo, "commit", return_value="new-head"), patch.object(Responses, "request", side_effect=model), \
+                patch.object(code_generation, "verify", side_effect=[diagnostics, None]), redirect_stdout(io.StringIO()):
+            self.assertEqual(code_generation.deliver(self.client, self.docs(), repo, [spec], {}, "head"), "new-head")
+        self.assertEqual(len(calls), 3)
+
+    @unittest.skipIf(os.name == "nt", "POSIX Git hook")
+    def test_failed_commit_restores_generated_files_and_index(self):
+        repo = self.init_repo()
+        initial = repo.head()
+        hooks = self.root / "hooks"
+        hooks.mkdir()
+        hook = hooks / "pre-commit"
+        hook.write_bytes(b"#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        repo.git("config", "core.hooksPath", str(hooks))
+        with self.assertRaises(SkillError):
+            repo.commit(initial, {"WebApi/Program.cs": (b"// base\n", b"// change\n"),
+                                  "WebApi/New.cs": (None, b"// new\n")}, "feat: change", "cases", self.docs())
+        self.assertEqual(repo.head(), initial)
+        self.assertEqual((self.root / "WebApi/Program.cs").read_bytes(), b"// base\n")
+        self.assertFalse((self.root / "WebApi/New.cs").exists())
+        self.assertEqual(repo.git("diff", "--cached", "--name-only").strip(), b"README.md")
+
+    def test_dotnet_exit_zero_without_expected_test_is_a_failure(self):
+        with patch.object(code_generation, "command", return_value=subprocess.CompletedProcess([], 0, b"", b"")):
+            with self.assertRaisesRegex(VerificationError, "Tests.Booking.Reserve"):
+                verify(self.root, self.root / "reports", ["Tests.Booking.Reserve"])
+
+
+if __name__ == "__main__":
+    unittest.main()
