@@ -2,6 +2,27 @@
   {
     "category": "open",
     "delegated": false,
+    "feature": "schedule",
+    "id": "k-008d02baf846e07e6ee0",
+    "links": [
+      "k-b259ea6df5ddd20e875f",
+      "k-bd78285a0c70abca7e99"
+    ],
+    "remaining": "Что возвращать, если клиент передал токен, `items.length = 0` и следующих страниц нет: `null` по контракту или исходный токен из запроса по пояснению?",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "1d1d90a5c38337c5688fd82dec32f67f83b0fd3f4a0142042d6bc1281fd14993",
+        "first": 25,
+        "label": "OPEN_QUESTIONS.md",
+        "last": 25
+      }
+    ],
+    "text": "Что возвращать, если клиент передал токен, `items.length = 0` и следующих страниц нет: `null` по контракту или исходный токен из запроса по пояснению?\nВходное утверждение (requirements): При переданном `continuationToken` и `items.length = 0` пояснение требует вернуть токен из запроса без исключения для конца выборки. Это несовместимо с обязательным `continuationToken: null`, когда следующих страниц нет."
+  },
+  {
+    "category": "open",
+    "delegated": false,
     "feature": "enrollment",
     "id": "k-1aa81f4fdfb2c3f5e5b6",
     "links": [
@@ -9,9 +30,17 @@
       "k-94a6496c69d1c238077f",
       "k-d361b8cc90711e15a633"
     ],
-    "remaining": "Что считать тем же телом для повтора `POST /enrollments` с одним `Idempotency-Key`, если `classId` и `seats` совпадают, но изменилось значение неизвестного поля? Сравнение распознанной модели даёт повтор исходного `201`, а сравнение исходного JSON относит запрос к неописанному случаю повторного использования ключа с другим телом.",
-    "resolved_by": [],
+    "remaining": "Не определено, считать ли изменение только неизвестного поля тем же телом и возвращать исходный `201` или считать тело другим и возвращать иной ответ. Установлено лишь, что изменённое тело не обрабатывается.",
+    "resolved_by": [
+      "k-ec7754f803dfbfb47cde"
+    ],
     "sources": [
+      {
+        "digest": "1d1d90a5c38337c5688fd82dec32f67f83b0fd3f4a0142042d6bc1281fd14993",
+        "first": 2,
+        "label": "OPEN_QUESTIONS.md",
+        "last": 2
+      },
       {
         "digest": "6a886dea10eaf935ef9f85b5ebd8fdabc19a10305ffddbeb1da819cb79273a1b",
         "first": 3,
@@ -27,11 +56,22 @@
     "feature": "waitlist",
     "id": "k-39fbc5dfaaeddbd28d59",
     "links": [
-      "k-16dcee101289b666f060"
+      "k-16dcee101289b666f060",
+      "k-42cbe957403257cffda9",
+      "k-c6ef3a8d7e82e7f40369",
+      "k-d30c374db5bc5c4e6f83"
     ],
-    "remaining": "Как именно работает `Idempotency-Key` для `POST /enrollments/waitlist`: что возвращать при повторе того же ключа с тем же или изменённым телом, как повтор соотносится с `already-waiting` и какую `position` возвращать, если она изменилась? Для очереди явно задана обязательность заголовка, но контракт повтора для `POST /enrollments` не распространён на этот маршрут явно.",
-    "resolved_by": [],
+    "remaining": "Не определены статус и тело ответа на повтор с тем же или изменённым телом, приоритет повтора относительно `already-waiting` и выбор между исходной и текущей `position`.",
+    "resolved_by": [
+      "k-ec7754f803dfbfb47cde"
+    ],
     "sources": [
+      {
+        "digest": "1d1d90a5c38337c5688fd82dec32f67f83b0fd3f4a0142042d6bc1281fd14993",
+        "first": 4,
+        "label": "OPEN_QUESTIONS.md",
+        "last": 4
+      },
       {
         "digest": "75628222b8ca3cac755a58a131cf55222f810ac887c85ab74e94289316159430",
         "first": 497,
@@ -61,9 +101,10 @@
     "links": [
       "k-1183ee375b725f2a34f8"
     ],
-    "remaining": "Для каких из семи остальных эндпоинтов достаточно действительного JWT без проверки роли? Указание, что роль значима только для загруженности залов, по-прежнему не согласуется с формулировкой «остальные пять».",
+    "remaining": "",
     "resolved_by": [
-      "k-81399354fa3869a06ff9"
+      "k-81399354fa3869a06ff9",
+      "k-a5cadc97aafd94f6b3d2"
     ],
     "sources": [
       {
@@ -88,7 +129,9 @@
     "id": "k-5ec592e38feaff6b5333",
     "links": [
       "k-330243b2d739bf4ce3a6",
+      "k-5a482603ac9021344690",
       "k-92cd5388a0b7ae1a5d67",
+      "k-9dd3e91464c8c7f494ec",
       "k-ce806176afbbf323daf7"
     ],
     "remaining": "Остальные не описанные контрактом пересечения очереди с бронированием остаются открытыми, в частности учёт посещений, возвращённых той же отменой, распределение при уменьшении `seats`, ответ при выходе после автозаписи и обработка первого запроса, который не помещается.",
@@ -97,6 +140,18 @@
       "k-9dd3e91464c8c7f494ec"
     ],
     "sources": [
+      {
+        "digest": "1d1d90a5c38337c5688fd82dec32f67f83b0fd3f4a0142042d6bc1281fd14993",
+        "first": 28,
+        "label": "OPEN_QUESTIONS.md",
+        "last": 28
+      },
+      {
+        "digest": "1d1d90a5c38337c5688fd82dec32f67f83b0fd3f4a0142042d6bc1281fd14993",
+        "first": 33,
+        "label": "OPEN_QUESTIONS.md",
+        "last": 36
+      },
       {
         "digest": "75628222b8ca3cac755a58a131cf55222f810ac887c85ab74e94289316159430",
         "first": 577,
@@ -117,9 +172,19 @@
       "k-bd78285a0c70abca7e99",
       "k-ffb2aec8c6cee9f34ca4"
     ],
-    "remaining": "Должно ли продолжение `GET /schedule` сохранять исходную выборку или читать актуальную со стабильным порядком занятий с одинаковым `startsAt`? При внешней отмене уже показанного занятия продолжение по номеру строки может пропустить ещё не показанное; один `startsAt` не различает занятия с одинаковым временем начала на границе страницы.",
-    "resolved_by": [],
+    "remaining": "Не определено, по исходной или по актуальной выборке применяется `scan_position` при внешних изменениях и чем стабилизируется порядок занятий с одинаковым `startsAt`.",
+    "resolved_by": [
+      "k-3a82c090fcc8712edbe4",
+      "k-6a23c6202d96c4df2165",
+      "k-cead949c92dc9c320d65"
+    ],
     "sources": [
+      {
+        "digest": "1d1d90a5c38337c5688fd82dec32f67f83b0fd3f4a0142042d6bc1281fd14993",
+        "first": 16,
+        "label": "OPEN_QUESTIONS.md",
+        "last": 16
+      },
       {
         "digest": "6a886dea10eaf935ef9f85b5ebd8fdabc19a10305ffddbeb1da819cb79273a1b",
         "first": 4,
@@ -147,6 +212,24 @@
     "resolved_by": [],
     "sources": [
       {
+        "digest": "1d1d90a5c38337c5688fd82dec32f67f83b0fd3f4a0142042d6bc1281fd14993",
+        "first": 28,
+        "label": "OPEN_QUESTIONS.md",
+        "last": 28
+      },
+      {
+        "digest": "1d1d90a5c38337c5688fd82dec32f67f83b0fd3f4a0142042d6bc1281fd14993",
+        "first": 32,
+        "label": "OPEN_QUESTIONS.md",
+        "last": 32
+      },
+      {
+        "digest": "1d1d90a5c38337c5688fd82dec32f67f83b0fd3f4a0142042d6bc1281fd14993",
+        "first": 35,
+        "label": "OPEN_QUESTIONS.md",
+        "last": 36
+      },
+      {
         "digest": "6a886dea10eaf935ef9f85b5ebd8fdabc19a10305ffddbeb1da819cb79273a1b",
         "first": 9,
         "label": "composite:6a886dea10eaf935ef9f",
@@ -172,6 +255,18 @@
     "resolved_by": [],
     "sources": [
       {
+        "digest": "1d1d90a5c38337c5688fd82dec32f67f83b0fd3f4a0142042d6bc1281fd14993",
+        "first": 28,
+        "label": "OPEN_QUESTIONS.md",
+        "last": 29
+      },
+      {
+        "digest": "1d1d90a5c38337c5688fd82dec32f67f83b0fd3f4a0142042d6bc1281fd14993",
+        "first": 35,
+        "label": "OPEN_QUESTIONS.md",
+        "last": 36
+      },
+      {
         "digest": "6a886dea10eaf935ef9f85b5ebd8fdabc19a10305ffddbeb1da819cb79273a1b",
         "first": 7,
         "label": "composite:6a886dea10eaf935ef9f",
@@ -187,11 +282,20 @@
     "id": "k-bd78285a0c70abca7e99",
     "links": [
       "k-330243b2d739bf4ce3a6",
+      "k-b259ea6df5ddd20e875f",
       "k-ce806176afbbf323daf7"
     ],
-    "remaining": "Какой формат выбрать для `continuationToken` в `GET /schedule`? Формат можно определить самостоятельно: токен непрозрачен для клиента, который передаёт полученную строку обратно без интерпретации; в ответе `null` означает отсутствие следующих страниц, а неразбираемый токен запроса даёт `400`.",
-    "resolved_by": [],
+    "remaining": "",
+    "resolved_by": [
+      "k-6a23c6202d96c4df2165"
+    ],
     "sources": [
+      {
+        "digest": "1d1d90a5c38337c5688fd82dec32f67f83b0fd3f4a0142042d6bc1281fd14993",
+        "first": 17,
+        "label": "OPEN_QUESTIONS.md",
+        "last": 17
+      },
       {
         "digest": "75628222b8ca3cac755a58a131cf55222f810ac887c85ab74e94289316159430",
         "first": 402,
@@ -218,10 +322,20 @@
     "delegated": true,
     "feature": "enrollment-api",
     "id": "k-cf263be9dc6aa744ea2f",
-    "links": [],
-    "remaining": "Как распределить восемь эндпоинтов по контроллерам? Распределение можно выбрать, не меняя маршруты, модели запросов и ответов и коды ответов.",
-    "resolved_by": [],
+    "links": [
+      "k-330243b2d739bf4ce3a6"
+    ],
+    "remaining": "Число новых контроллеров и распределение восьми эндпоинтов между ними по-прежнему можно выбрать, не меняя внешний контракт.",
+    "resolved_by": [
+      "k-3a481c82ecd59e6de4b9"
+    ],
     "sources": [
+      {
+        "digest": "1d1d90a5c38337c5688fd82dec32f67f83b0fd3f4a0142042d6bc1281fd14993",
+        "first": 39,
+        "label": "OPEN_QUESTIONS.md",
+        "last": 39
+      },
       {
         "digest": "75628222b8ca3cac755a58a131cf55222f810ac887c85ab74e94289316159430",
         "first": 79,
@@ -255,6 +369,24 @@
     "resolved_by": [],
     "sources": [
       {
+        "digest": "1d1d90a5c38337c5688fd82dec32f67f83b0fd3f4a0142042d6bc1281fd14993",
+        "first": 28,
+        "label": "OPEN_QUESTIONS.md",
+        "last": 28
+      },
+      {
+        "digest": "1d1d90a5c38337c5688fd82dec32f67f83b0fd3f4a0142042d6bc1281fd14993",
+        "first": 31,
+        "label": "OPEN_QUESTIONS.md",
+        "last": 31
+      },
+      {
+        "digest": "1d1d90a5c38337c5688fd82dec32f67f83b0fd3f4a0142042d6bc1281fd14993",
+        "first": 35,
+        "label": "OPEN_QUESTIONS.md",
+        "last": 36
+      },
+      {
         "digest": "6a886dea10eaf935ef9f85b5ebd8fdabc19a10305ffddbeb1da819cb79273a1b",
         "first": 10,
         "label": "composite:6a886dea10eaf935ef9f",
@@ -279,6 +411,24 @@
     "remaining": "Запускать ли распределение очереди при уменьшении `seats`, когда мест становится достаточно первому ожидающему? При автозаписи в рамках изменения у ожидающего появляется активная бронь и увеличивается `mySeats`; без неё свободные места отражаются в `freeSeats` и могут быть заняты обычной бронью, а клиент продолжает ждать. Независимо от выбора уменьшение возвращает разницу посещений, расписание учитывает активные брони, вместимость не превышается, остаток не становится отрицательным и за одну бронь посещения списываются один раз. Выбор отметить `// решение:` и описать в заметках.",
     "resolved_by": [],
     "sources": [
+      {
+        "digest": "1d1d90a5c38337c5688fd82dec32f67f83b0fd3f4a0142042d6bc1281fd14993",
+        "first": 28,
+        "label": "OPEN_QUESTIONS.md",
+        "last": 28
+      },
+      {
+        "digest": "1d1d90a5c38337c5688fd82dec32f67f83b0fd3f4a0142042d6bc1281fd14993",
+        "first": 30,
+        "label": "OPEN_QUESTIONS.md",
+        "last": 30
+      },
+      {
+        "digest": "1d1d90a5c38337c5688fd82dec32f67f83b0fd3f4a0142042d6bc1281fd14993",
+        "first": 35,
+        "label": "OPEN_QUESTIONS.md",
+        "last": 36
+      },
       {
         "digest": "6a886dea10eaf935ef9f85b5ebd8fdabc19a10305ffddbeb1da819cb79273a1b",
         "first": 8,

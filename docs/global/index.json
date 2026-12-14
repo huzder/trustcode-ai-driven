@@ -180,6 +180,29 @@
     "category": "global",
     "delegated": false,
     "feature": "global",
+    "id": "k-3a481c82ecd59e6de4b9",
+    "links": [
+      "k-1183ee375b725f2a34f8",
+      "k-330243b2d739bf4ce3a6",
+      "k-9382546ea03a9575c6e2",
+      "k-cf263be9dc6aa744ea2f"
+    ],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "1d1d90a5c38337c5688fd82dec32f67f83b0fd3f4a0142042d6bc1281fd14993",
+        "first": 38,
+        "label": "OPEN_QUESTIONS.md",
+        "last": 42
+      }
+    ],
+    "text": "Все восемь добавляемых эндпоинтов размещать в новых контроллерах, используя заданные маршруты и не меняя модели запросов, модели ответов и коды ответов."
+  },
+  {
+    "category": "global",
+    "delegated": false,
+    "feature": "global",
     "id": "k-3ae65e58e215c58188c1",
     "links": [
       "k-330243b2d739bf4ce3a6"
@@ -337,6 +360,28 @@
     "category": "global",
     "delegated": false,
     "feature": "global",
+    "id": "k-a5cadc97aafd94f6b3d2",
+    "links": [
+      "k-3f285a6233ab0a72b4e9",
+      "k-81399354fa3869a06ff9",
+      "k-fb24fda1264cfb3fc8f2"
+    ],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "1d1d90a5c38337c5688fd82dec32f67f83b0fd3f4a0142042d6bc1281fd14993",
+        "first": 9,
+        "label": "OPEN_QUESTIONS.md",
+        "last": 13
+      }
+    ],
+    "text": "Из восьми эндпоинтов только `GET /analytics/load` требует роль `admin`. Для остальных семи достаточно действительного JWT без проверки роли."
+  },
+  {
+    "category": "global",
+    "delegated": false,
+    "feature": "global",
     "id": "k-b831323241ad3e68e28e",
     "links": [
       "k-330243b2d739bf4ce3a6"
@@ -410,6 +455,30 @@
       }
     ],
     "text": "Отказ в операции не меняет состояние: число занятых мест и остаток посещений остаются прежними."
+  },
+  {
+    "category": "global",
+    "delegated": false,
+    "feature": "global",
+    "id": "k-ec7754f803dfbfb47cde",
+    "links": [
+      "k-16dcee101289b666f060",
+      "k-1aa81f4fdfb2c3f5e5b6",
+      "k-39a12b6d26f418ea6383",
+      "k-39fbc5dfaaeddbd28d59",
+      "k-d30c374db5bc5c4e6f83"
+    ],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "1d1d90a5c38337c5688fd82dec32f67f83b0fd3f4a0142042d6bc1281fd14993",
+        "first": 6,
+        "label": "OPEN_QUESTIONS.md",
+        "last": 6
+      }
+    ],
+    "text": "Для операций, требующих идемпотентности, кэшировать запрос в Redis по составному ключу из названия эндпоинта, пользователя и `Idempotency-Key`. При повторе с той же связкой изменённое тело не обрабатывается."
   },
   {
     "category": "global",

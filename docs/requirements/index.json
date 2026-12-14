@@ -189,6 +189,27 @@
   {
     "category": "requirements",
     "delegated": false,
+    "feature": "schedule",
+    "id": "k-3a82c090fcc8712edbe4",
+    "links": [
+      "k-b259ea6df5ddd20e875f",
+      "k-bd78285a0c70abca7e99"
+    ],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "1d1d90a5c38337c5688fd82dec32f67f83b0fd3f4a0142042d6bc1281fd14993",
+        "first": 23,
+        "label": "OPEN_QUESTIONS.md",
+        "last": 23
+      }
+    ],
+    "text": "`GET /schedule` начинает с `scan_position = 0`, если токен не передан или успешно расшифрованный токен содержит устаревшие параметры `from`, `to`, `roomId`, `limit`. Сброс позиции не применяется к неразбираемому токену: для него сохраняется `400`."
+  },
+  {
+    "category": "requirements",
+    "delegated": false,
     "feature": "waitlist",
     "id": "k-42cbe957403257cffda9",
     "links": [
@@ -256,6 +277,12 @@
     "resolved_by": [],
     "sources": [
       {
+        "digest": "1d1d90a5c38337c5688fd82dec32f67f83b0fd3f4a0142042d6bc1281fd14993",
+        "first": 33,
+        "label": "OPEN_QUESTIONS.md",
+        "last": 33
+      },
+      {
         "digest": "6a886dea10eaf935ef9f85b5ebd8fdabc19a10305ffddbeb1da819cb79273a1b",
         "first": 5,
         "label": "composite:6a886dea10eaf935ef9f",
@@ -307,6 +334,28 @@
       }
     ],
     "text": "Повторная отмена той же брони возвращает `200` и тот же результат, что и первая отмена, включая исходное значение `refundedVisits`; состояние повторно не меняется."
+  },
+  {
+    "category": "requirements",
+    "delegated": false,
+    "feature": "schedule",
+    "id": "k-6a23c6202d96c4df2165",
+    "links": [
+      "k-69552a6770b08811a47c",
+      "k-b259ea6df5ddd20e875f",
+      "k-bd78285a0c70abca7e99"
+    ],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "1d1d90a5c38337c5688fd82dec32f67f83b0fd3f4a0142042d6bc1281fd14993",
+        "first": 20,
+        "label": "OPEN_QUESTIONS.md",
+        "last": 21
+      }
+    ],
+    "text": "`continuationToken` для последовательного сканирования `GET /schedule` должен хранить зашифрованную связку `(from, to, roomId, limit, scan_position)`."
   },
   {
     "category": "requirements",
@@ -373,6 +422,12 @@
     "resolved_by": [],
     "sources": [
       {
+        "digest": "1d1d90a5c38337c5688fd82dec32f67f83b0fd3f4a0142042d6bc1281fd14993",
+        "first": 11,
+        "label": "OPEN_QUESTIONS.md",
+        "last": 11
+      },
+      {
         "digest": "75628222b8ca3cac755a58a131cf55222f810ac887c85ab74e94289316159430",
         "first": 442,
         "label": "ЗАДАНИЕ.md",
@@ -428,6 +483,12 @@
     "remaining": "",
     "resolved_by": [],
     "sources": [
+      {
+        "digest": "1d1d90a5c38337c5688fd82dec32f67f83b0fd3f4a0142042d6bc1281fd14993",
+        "first": 33,
+        "label": "OPEN_QUESTIONS.md",
+        "last": 33
+      },
       {
         "digest": "6a886dea10eaf935ef9f85b5ebd8fdabc19a10305ffddbeb1da819cb79273a1b",
         "first": 6,
@@ -597,6 +658,28 @@
       }
     ],
     "text": "Порядок очереди определяется временем постановки; `position` на момент ответа считается с 1 только среди тех, кто ещё ждёт."
+  },
+  {
+    "category": "requirements",
+    "delegated": false,
+    "feature": "schedule",
+    "id": "k-cead949c92dc9c320d65",
+    "links": [
+      "k-69552a6770b08811a47c",
+      "k-b259ea6df5ddd20e875f",
+      "k-bd78285a0c70abca7e99"
+    ],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "1d1d90a5c38337c5688fd82dec32f67f83b0fd3f4a0142042d6bc1281fd14993",
+        "first": 24,
+        "label": "OPEN_QUESTIONS.md",
+        "last": 24
+      }
+    ],
+    "text": "При формировании нового токена `GET /schedule` возвращать зашифрованную связку `(from, to, roomId, limit, scan_position + items.length)`; позиция продвигается на фактическое число возвращённых занятий."
   },
   {
     "category": "requirements",
