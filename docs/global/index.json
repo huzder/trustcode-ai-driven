@@ -200,6 +200,26 @@
     "category": "global",
     "delegated": false,
     "feature": "global",
+    "id": "k-4ac5e6d18bdb91f91245",
+    "links": [
+      "k-650df99141b59173293b"
+    ],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "5580f571d9fb6d9525d04feff17f2956d38d0d572d35f38657f77c8f7593085c",
+        "first": 1,
+        "label": "inline",
+        "last": 1
+      }
+    ],
+    "text": "При реализации функциональности нельзя изменять схему БД."
+  },
+  {
+    "category": "global",
+    "delegated": false,
+    "feature": "global",
     "id": "k-4dcaa321fec80c94d164",
     "links": [
       "k-330243b2d739bf4ce3a6",
