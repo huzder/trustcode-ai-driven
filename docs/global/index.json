@@ -85,6 +85,26 @@
     "category": "global",
     "delegated": false,
     "feature": "global",
+    "id": "k-292b680071b0ca715a9b",
+    "links": [
+      "k-1183ee375b725f2a34f8"
+    ],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "11beb33efff5de3a6eee3c0e3e1e8b02a00b3acb450e9249b78b1b29d3a9017f",
+        "first": 1,
+        "label": "inline",
+        "last": 1
+      }
+    ],
+    "text": "При реализации прикладной функциональности применять подход Mediatr."
+  },
+  {
+    "category": "global",
+    "delegated": false,
+    "feature": "global",
     "id": "k-2cba0edfd4fded14802e",
     "links": [],
     "remaining": "",
@@ -137,6 +157,24 @@
       }
     ],
     "text": "Лимит — 60 запросов в минуту от одного пользователя суммарно по всем восьми эндпоинтам задания. 61-й запрос в пределах минуты получает `429`."
+  },
+  {
+    "category": "global",
+    "delegated": false,
+    "feature": "global",
+    "id": "k-38f32340fb1ee13fccdd",
+    "links": [],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "11beb33efff5de3a6eee3c0e3e1e8b02a00b3acb450e9249b78b1b29d3a9017f",
+        "first": 1,
+        "label": "inline",
+        "last": 1
+      }
+    ],
+    "text": "Для инфраструктурного и общего функционала использовать механизмы ASP.NET Core, например filters и middlewares, когда они уместны."
   },
   {
     "category": "global",
@@ -312,6 +350,26 @@
       }
     ],
     "text": "Сохранять состав и количество существующих начальных пользователей, залов, занятий, абонементов и броней. При изменении схемы обязательно адаптировать заполнение: существующие данные сохраняются, а новые колонки получают осмысленные значения, а не остаются пустыми. Свои записи для отладки добавлять разрешено."
+  },
+  {
+    "category": "global",
+    "delegated": false,
+    "feature": "global",
+    "id": "k-c321ce228f1433dbe767",
+    "links": [
+      "k-37bae9a0dcb5aebc8229"
+    ],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "11beb33efff5de3a6eee3c0e3e1e8b02a00b3acb450e9249b78b1b29d3a9017f",
+        "first": 1,
+        "label": "inline",
+        "last": 1
+      }
+    ],
+    "text": "Инкапсулировать работу с БД в репозиториях и избегать raw SQL."
   },
   {
     "category": "global",
