@@ -1,0 +1,146 @@
+[
+  {
+    "category": "implemented",
+    "delegated": false,
+    "feature": "data-access",
+    "id": "k-37bae9a0dcb5aebc8229",
+    "links": [],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "75628222b8ca3cac755a58a131cf55222f810ac887c85ab74e94289316159430",
+        "first": 120,
+        "label": "ЗАДАНИЕ.md",
+        "last": 121
+      },
+      {
+        "digest": "75628222b8ca3cac755a58a131cf55222f810ac887c85ab74e94289316159430",
+        "first": 67,
+        "label": "ЗАДАНИЕ.md",
+        "last": 67
+      }
+    ],
+    "text": "Слой доступа к данным уже содержит EF Core, контекст, сущности, репозитории и `UnitOfWork`. Набор готовых методов не покрывает все сценарии задания."
+  },
+  {
+    "category": "implemented",
+    "delegated": false,
+    "feature": "cache",
+    "id": "k-39a12b6d26f418ea6383",
+    "links": [],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "75628222b8ca3cac755a58a131cf55222f810ac887c85ab74e94289316159430",
+        "first": 68,
+        "label": "ЗАДАНИЕ.md",
+        "last": 68
+      }
+    ],
+    "text": "Для кэширования в проекте есть `ICacheService` поверх Redis."
+  },
+  {
+    "category": "implemented",
+    "delegated": false,
+    "feature": "test-infrastructure",
+    "id": "k-53c853befd9c05ba0145",
+    "links": [],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "75628222b8ca3cac755a58a131cf55222f810ac887c85ab74e94289316159430",
+        "first": 71,
+        "label": "ЗАДАНИЕ.md",
+        "last": 71
+      }
+    ],
+    "text": "Существующий тестовый проект пуст, но в нём настроены фабрика приложения и фикстура, создающая отдельную базу на каждый прогон."
+  },
+  {
+    "category": "implemented",
+    "delegated": false,
+    "feature": "global",
+    "id": "k-7a1bfa3ae1f1f2dfa3cd",
+    "links": [],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "75628222b8ca3cac755a58a131cf55222f810ac887c85ab74e94289316159430",
+        "first": 148,
+        "label": "ЗАДАНИЕ.md",
+        "last": 148
+      },
+      {
+        "digest": "75628222b8ca3cac755a58a131cf55222f810ac887c85ab74e94289316159430",
+        "first": 69,
+        "label": "ЗАДАНИЕ.md",
+        "last": 69
+      }
+    ],
+    "text": "Глобальный обработчик исключений формирует ответы об ошибках единого вида."
+  },
+  {
+    "category": "implemented",
+    "delegated": false,
+    "feature": "global",
+    "id": "k-9f4938326d8c40f33bfc",
+    "links": [],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "75628222b8ca3cac755a58a131cf55222f810ac887c85ab74e94289316159430",
+        "first": 65,
+        "label": "ЗАДАНИЕ.md",
+        "last": 65
+      }
+    ],
+    "text": "Postgres и Redis запускаются через `docker-compose`."
+  },
+  {
+    "category": "implemented",
+    "delegated": false,
+    "feature": "database-initialization",
+    "id": "k-a0636610b2ecbf3ab73d",
+    "links": [],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "75628222b8ca3cac755a58a131cf55222f810ac887c85ab74e94289316159430",
+        "first": 100,
+        "label": "ЗАДАНИЕ.md",
+        "last": 101
+      },
+      {
+        "digest": "75628222b8ca3cac755a58a131cf55222f810ac887c85ab74e94289316159430",
+        "first": 70,
+        "label": "ЗАДАНИЕ.md",
+        "last": 70
+      }
+    ],
+    "text": "При старте приложения применяются миграции и заполняются начальные данные: пользователи, залы, занятия, абонементы и брони."
+  },
+  {
+    "category": "implemented",
+    "delegated": false,
+    "feature": "auth-login",
+    "id": "k-ea0d63e6d8a3b763056f",
+    "links": [],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "75628222b8ca3cac755a58a131cf55222f810ac887c85ab74e94289316159430",
+        "first": 66,
+        "label": "ЗАДАНИЕ.md",
+        "last": 66
+      }
+    ],
+    "text": "`POST /auth/login` выдаёт JWT; тестовые пользователи создаются сидами, их учётные данные указаны в `README`."
+  }
+]

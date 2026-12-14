@@ -1,0 +1,203 @@
+[
+  {
+    "category": "business",
+    "delegated": false,
+    "feature": "membership",
+    "id": "k-0bca0fdc309d8ec760fc",
+    "links": [
+      "k-317b96ad9080dfe662b4"
+    ],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "75628222b8ca3cac755a58a131cf55222f810ac887c85ab74e94289316159430",
+        "first": 141,
+        "label": "ЗАДАНИЕ.md",
+        "last": 145
+      },
+      {
+        "digest": "75628222b8ca3cac755a58a131cf55222f810ac887c85ab74e94289316159430",
+        "first": 177,
+        "label": "ЗАДАНИЕ.md",
+        "last": 179
+      }
+    ],
+    "text": "Абонемент действует по дату `validUntil` включительно. Срок проверяется на момент запроса, а не на дату занятия: действующий сегодня абонемент позволяет записаться на более позднее занятие, даже если к его дате срок истечёт."
+  },
+  {
+    "category": "business",
+    "delegated": false,
+    "feature": "group-class",
+    "id": "k-111c53433eb7e9dce259",
+    "links": [],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "75628222b8ca3cac755a58a131cf55222f810ac887c85ab74e94289316159430",
+        "first": 32,
+        "label": "ЗАДАНИЕ.md",
+        "last": 33
+      }
+    ],
+    "text": "Групповое занятие проходит в зале и имеет время начала, продолжительность и вместимость — максимальное число человек, которых можно записать."
+  },
+  {
+    "category": "business",
+    "delegated": false,
+    "feature": "enrollment",
+    "id": "k-2a28ac4045d93323191a",
+    "links": [],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "75628222b8ca3cac755a58a131cf55222f810ac887c85ab74e94289316159430",
+        "first": 41,
+        "label": "ЗАДАНИЕ.md",
+        "last": 44
+      }
+    ],
+    "text": "Каждая запись клиента на занятие — самостоятельная бронь, называемая `enrollment` в маршрутах и моделях. Один клиент может держать несколько отдельных броней на одно занятие; число броней не ограничено."
+  },
+  {
+    "category": "business",
+    "delegated": false,
+    "feature": "membership",
+    "id": "k-317b96ad9080dfe662b4",
+    "links": [],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "75628222b8ca3cac755a58a131cf55222f810ac887c85ab74e94289316159430",
+        "first": 35,
+        "label": "ЗАДАНИЕ.md",
+        "last": 37
+      }
+    ],
+    "text": "У каждого клиента ровно один абонемент с ограниченным сроком действия и определённым числом посещений. Клиентов без абонемента в базе не бывает; это состояние обрабатывать не требуется."
+  },
+  {
+    "category": "business",
+    "delegated": false,
+    "feature": "waitlist",
+    "id": "k-73bdedb202d51b420552",
+    "links": [],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "75628222b8ca3cac755a58a131cf55222f810ac887c85ab74e94289316159430",
+        "first": 335,
+        "label": "ЗАДАНИЕ.md",
+        "last": 337
+      },
+      {
+        "digest": "75628222b8ca3cac755a58a131cf55222f810ac887c85ab74e94289316159430",
+        "first": 55,
+        "label": "ЗАДАНИЕ.md",
+        "last": 57
+      }
+    ],
+    "text": "Клиент встаёт в лист ожидания, когда свободных мест на занятии нет. Места, освобождённые при отмене брони, достаются ожидающим в порядке вступления в очередь."
+  },
+  {
+    "category": "business",
+    "delegated": false,
+    "feature": "class-cancellation",
+    "id": "k-96d5872756208d13db29",
+    "links": [],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "75628222b8ca3cac755a58a131cf55222f810ac887c85ab74e94289316159430",
+        "first": 46,
+        "label": "ЗАДАНИЕ.md",
+        "last": 47
+      }
+    ],
+    "text": "На занятие, отменённое клубом, нельзя записаться. Уже оформленные брони сохраняются, чтобы клиент мог увидеть, что занятие отменено."
+  },
+  {
+    "category": "business",
+    "delegated": false,
+    "feature": "waitlist",
+    "id": "k-9e39cf75cd4c235d119b",
+    "links": [
+      "k-111c53433eb7e9dce259",
+      "k-317b96ad9080dfe662b4",
+      "k-92cd5388a0b7ae1a5d67",
+      "k-fe640e68a87f6e385ec7"
+    ],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "75628222b8ca3cac755a58a131cf55222f810ac887c85ab74e94289316159430",
+        "first": 582,
+        "label": "ЗАДАНИЕ.md",
+        "last": 586
+      }
+    ],
+    "text": "Для любого решения о взаимодействии очереди с бронированием действуют инварианты: занятых мест не больше вместимости, остаток посещений не отрицателен, посещения за одну бронь списываются только один раз."
+  },
+  {
+    "category": "business",
+    "delegated": false,
+    "feature": "group-class",
+    "id": "k-c2e5d70361c31325cbfc",
+    "links": [
+      "k-111c53433eb7e9dce259"
+    ],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "75628222b8ca3cac755a58a131cf55222f810ac887c85ab74e94289316159430",
+        "first": 172,
+        "label": "ЗАДАНИЕ.md",
+        "last": 172
+      }
+    ],
+    "text": "Занятие считается начавшимся, когда текущий момент равен времени начала или позже него."
+  },
+  {
+    "category": "business",
+    "delegated": false,
+    "feature": "enrollment",
+    "id": "k-fe640e68a87f6e385ec7",
+    "links": [],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "75628222b8ca3cac755a58a131cf55222f810ac887c85ab74e94289316159430",
+        "first": 189,
+        "label": "ЗАДАНИЕ.md",
+        "last": 189
+      },
+      {
+        "digest": "75628222b8ca3cac755a58a131cf55222f810ac887c85ab74e94289316159430",
+        "first": 197,
+        "label": "ЗАДАНИЕ.md",
+        "last": 198
+      },
+      {
+        "digest": "75628222b8ca3cac755a58a131cf55222f810ac887c85ab74e94289316159430",
+        "first": 232,
+        "label": "ЗАДАНИЕ.md",
+        "last": 232
+      },
+      {
+        "digest": "75628222b8ca3cac755a58a131cf55222f810ac887c85ab74e94289316159430",
+        "first": 37,
+        "label": "ЗАДАНИЕ.md",
+        "last": 39
+      }
+    ],
+    "text": "Клиент может записать себя и гостей, заняв несколько мест. Каждое занятое место расходует одно посещение из абонемента клиента."
+  }
+]
