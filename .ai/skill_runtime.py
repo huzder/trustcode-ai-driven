@@ -224,6 +224,7 @@ class Documents:
         if pending:
             atomic_write(self.journal, json_bytes(pending))
             self.recover()
+            self.observed.update({name: fingerprint(json_bytes(entry["value"])) for name, entry in pending.items()})
 
 
 class Codex:

@@ -1,4 +1,5 @@
 import re
+import sys
 
 from knowledge import feature_name, features, public_knowledge, read_knowledge, references, sorted_unique
 from skill_runtime import INTEGER, STRING, SkillError, array, choice, fingerprint, obj, validate
@@ -155,29 +156,28 @@ def run_specifications(client, documents, source, args):
         catalog.append({"feature": feature, "entrypoints": sorted(entrypoints), "examples": examples})
     selected = select_features(client, "select_specifications", focus, catalog)
     signature = client.signature("generate_specifications", SPEC)
-    updates = {}
-    messages = []
-    for feature in selected:
+    for index, feature in enumerate(selected, 1):
         context, pertinent = spec_context(records, feature, all_features)
         digest = knowledge_hash(context)
+        name = f"docs/specifications/{feature}.json"
         old = load_spec(documents, feature)
         if (not client.refresh and old and old["knowledge_hash"] == digest and old["generator"] == signature
                 and set(old["spec"]["dependencies"]) <= set(all_features)):
-            messages.append((feature, old, "актуальна"))
-            continue
-        schema = spec_schema(pertinent, feature, all_features)
-        try:
-            result = client.ask("generate_specifications", schema, {"phase": "specify", **context},
-                                lambda result: check_spec(result, pertinent, feature, all_features), cached_schema=SPEC)
-        except SkillError as error:
-            raise SkillError(f"Спецификация {feature}. {error}") from error
-        blockers = result.pop("blockers")
-        value = {"version": 1, "feature": feature, "knowledge_hash": digest, "generator": signature,
-                 "blockers": blockers, "spec": result}
-        updates[f"docs/specifications/{feature}.json"] = value
-        messages.append((feature, value, "записана"))
-    documents.publish(updates)
-    for feature, value, state in messages:
+            value, state = old, "актуальна"
+        else:
+            print(f"Спецификация {index}/{len(selected)} {feature}, записей знаний {len(pertinent)}.", file=sys.stderr)
+            schema = spec_schema(pertinent, feature, all_features)
+            try:
+                result = client.ask("generate_specifications", schema, {"phase": "specify", **context},
+                                    lambda result: check_spec(result, pertinent, feature, all_features), cached_schema=SPEC)
+            except SkillError as error:
+                raise SkillError(f"Спецификация {feature}. {error}") from error
+            blockers = result.pop("blockers")
+            value = {"version": 1, "feature": feature, "knowledge_hash": digest, "generator": signature,
+                     "blockers": blockers, "spec": result}
+            documents.publish({name: value})
+            state = "записана"
         blocked = len(value["blockers"]) + len(value["spec"]["gaps"])
         note = f", открытых блокеров {blocked}" if blocked else ""
-        print(f"Спецификация {feature} {state}{note}.")
+        print(f"Спецификация {feature} {state}{note}.", flush=True)
+    documents.ensure_current()

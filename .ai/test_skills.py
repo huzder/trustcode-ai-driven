@@ -412,6 +412,43 @@ class SkillsTest(unittest.TestCase):
             stored = self.docs().load(f"docs/specifications/{feature}.json")
             self.assertEqual(stored["spec"], spec(feature, ids[feature]))
 
+    def test_bulk_specifications_resume_after_a_later_feature_fails(self):
+        records = apply_ingest({"additions": [
+            addition("Create a booking", feature="booking"),
+            addition("Show a new booking in the schedule", feature="schedule"),
+        ]}, {}, "requirements.md", "origin", 1, 1, "text")
+        write_knowledge(self.docs(), {}, records)
+        ids = {item["feature"]: key for key, item in records.items()}
+
+        def reply(body, *, report_usage=None):
+            feature = json.loads(json.loads(body)["input"][1]["content"])["feature"]
+            key = ids[feature]
+            return {"title": feature, "summary": f"Implement {feature}", "rules": [], "gaps": [], "decisions": [],
+                    "dependencies": ["booking"] if feature == "schedule" else [],
+                    "contracts": [{"name": feature, "inputs": [], "outcomes": ["200"], "knowledge": [key]}],
+                    "scenarios": [{"id": "works", "given": [], "when": "Make a request", "then": ["200"], "knowledge": [key]}]}
+
+        def interrupt_schedule(body, *, report_usage=None):
+            result = reply(body)
+            if result["title"] == "schedule":
+                raise SkillError("Codex CLI не завершился за 600 с.")
+            return result
+
+        with patch.object(Responses, "request", side_effect=interrupt_schedule), redirect_stdout(io.StringIO()) as output:
+            with self.assertRaisesRegex(SkillError, "Спецификация schedule"):
+                run_specifications(self.client, self.docs(), ("inline", ""), self.args)
+            self.assertIn("Спецификация booking записана", output.getvalue())
+        self.assertIsNotNone(self.docs().load("docs/specifications/booking.json"))
+        self.assertIsNone(self.docs().load("docs/specifications/schedule.json"))
+        for path in (self.cache / "responses").glob("*.json"):
+            path.unlink()
+
+        with patch.object(Responses, "request", side_effect=reply) as api, redirect_stdout(io.StringIO()):
+            run_specifications(self.client, self.docs(), ("inline", ""), self.args)
+            api.assert_called_once()
+        saved = self.docs().load("docs/specifications/schedule.json")
+        self.assertEqual(saved["spec"]["dependencies"], ["booking"])
+
     def test_specification_request_in_natural_language_selects_one_matching_function(self):
         requested = "создай спецификацию на расчет загруженности залов"
         knowledge = apply_ingest({"additions": [
