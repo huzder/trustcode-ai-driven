@@ -14,7 +14,8 @@ public class PassConfiguration : IEntityTypeConfiguration<Pass>
 
         builder.Property(x => x.Id).HasColumnName("id");
         builder.Property(x => x.UserId).HasColumnName("user_id");
-        builder.Property(x => x.RemainingVisits).HasColumnName("remaining_visits");
+        // решение: Остаток служит токеном конкурентности EF, чтобы защитить списание без изменения схемы БД.
+        builder.Property(x => x.RemainingVisits).HasColumnName("remaining_visits").IsConcurrencyToken();
         builder.Property(x => x.ValidUntil).HasColumnName("valid_until").HasColumnType("date");
 
         builder
