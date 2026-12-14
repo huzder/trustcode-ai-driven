@@ -8,6 +8,8 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from collections import Counter
+from dataclasses import dataclass
+from graphlib import TopologicalSorter
 from pathlib import Path, PurePosixPath
 
 from knowledge import features, read_knowledge
@@ -87,6 +89,16 @@ class Repository:
         self.git("checkout-index", "--all", f"--prefix={checkout.as_posix()}/", env=env)
         files = self.git("ls-tree", "-r", "--name-only", "-z", head).split(b"\0")
         return checkout, sorted(name for entry in files if project_file(name := os.fsdecode(entry)))
+
+    def project_state(self, head):
+        state = {}
+        for entry in self.git("ls-tree", "-r", "-z", head).split(b"\0"):
+            if entry:
+                metadata, path = entry.split(b"\t", 1)
+                name = os.fsdecode(path)
+                if project_file(name):
+                    state[name] = metadata.decode("ascii")
+        return state
 
     def check_target(self, head, names):
         self.ensure_available()
@@ -248,14 +260,14 @@ def seed_references(checkout, names, context):
     return references
 
 
-def check_delivery(result, checkout, files, context, expected, open_questions):
+def check_delivery(result, checkout, files, context, expected, open_questions, *, require_test_changes=True):
     status = result["status"]
     if not result["summary"].strip():
         raise SkillError("Генератор не сформулировал результат.")
     if status in ("need_context", "blocked"):
         if result["edits"] or result["coverage"] or result["assumptions"]:
             raise SkillError("Незавершённый результат содержит изменения, покрытие или допущения.")
-        if status == "need_context" and (not result["read"] or set(result["read"]) - (set(files) - context.keys())):
+        if status == "need_context" and (not result["read"] or set(result["read"]) - (set(files) - set(context))):
             raise SkillError("Запрошены отсутствующие или уже переданные исходники.")
         if status == "blocked" and result["read"]:
             raise SkillError("Блокировка содержит запрос исходников.")
@@ -320,7 +332,8 @@ def check_delivery(result, checkout, files, context, expected, open_questions):
         covered_features.add(feature)
         if name in patch:
             changed_tests.add(name)
-    if expected - covered or draft_features - covered_features or (status == "implement" and not changed_tests):
+    if (expected - covered or draft_features - covered_features
+            or (status == "implement" and require_test_changes and not changed_tests)):
         raise SkillError("Нужно покрыть каждый заданный сценарий и проверить подтверждённое поведение каждой черновой спецификации.")
     return result, patch
 
@@ -356,7 +369,7 @@ def verify(checkout, results, methods):
                                 "Проверьте тестовые атрибуты и полные имена методов: " + ", ".join(sorted(missing)))
 
 
-def delivery_groups(selected, dependencies):
+def delivery_waves(selected, dependencies):
     def reachable(feature):
         found = set()
         pending = [feature]
@@ -369,90 +382,227 @@ def delivery_groups(selected, dependencies):
 
     closure = {feature: reachable(feature) for feature in sorted(selected)}
     groups = {tuple(sorted(peer for peer in reach if feature in closure[peer])) for feature, reach in closure.items()}
-    remaining = set(selected)
-    while groups:
-        ready = [group for group in groups
-                 if not ((set().union(*(closure[feature] for feature in group)) - set(group)) & remaining)]
-        for group in sorted(ready):
-            yield group
-            groups.remove(group)
-            remaining.difference_update(group)
+    owners = {feature: group for group in groups for feature in group}
+    graph = {group: sorted({owners[dependency] for feature in group for dependency in dependencies[feature]
+                            if dependency in owners and owners[dependency] != group}) for group in sorted(groups)}
+    order = TopologicalSorter(graph)
+    order.prepare()
+    while order.is_active():
+        ready = sorted(order.get_ready())
+        yield ready
+        order.done(*ready)
 
 
-def deliver(client, documents, repo, specs, open_questions, head):
-    group = [item["feature"] for item in specs]
-    expected = {f"{item['feature']}/{case['id']}" for item in specs for case in item["spec"]["scenarios"]}
-    if open_questions:
-        assumptions = array(obj(**{**ASSUMPTION["properties"], "issue": choice(*sorted(open_questions))}))
+def scenario_ids(specs):
+    return {f"{item['feature']}/{case['id']}" for item in specs for case in item["spec"]["scenarios"]}
+
+
+def contract_reference(item):
+    spec = implementation_specs([item])[0]["spec"]
+    return {"feature": item["feature"], "entrypoints": [contract["name"] for contract in spec["contracts"]],
+            "signature": fingerprint([spec[key] for key in ("contracts", "rules", "decisions")])}
+
+
+@dataclass
+class Proposal:
+    specs: list
+    questions: dict
+    reply: dict
+    paths: set
+
+
+@dataclass
+class DeliveryResult:
+    head: str
+    paths: set
+    methods: set
+
+
+class ImplementationRequest:
+    def __init__(self, client, checkout, files, specs, questions, prerequisites, peers=()):
+        self.client = client
+        self.checkout = checkout
+        self.files = sorted(files)
+        self.specs = specs
+        self.questions = questions
+        self.expected = scenario_ids(specs)
+        self.label = ", ".join(item["feature"] for item in specs)
+        self.paths = set()
+        if questions:
+            assumptions = array(obj(**{**ASSUMPTION["properties"], "issue": choice(*sorted(questions))}))
+        else:
+            assumptions = {**DELIVERY["properties"]["assumptions"], "maxItems": 0}
+        self.schema = obj(**{**DELIVERY["properties"], "assumptions": assumptions})
+        self.schema["description"] = (
+            "Полные исходники для правок находятся в files. reference_excerpts содержат выдержки для справки. "
+            "Запрашивай полный файл из выдержек, только если нужных сведений в ней нет. "
+            "Уже переданные файлы остаются в контексте при догрузке."
+        )
+        projected = implementation_specs(specs)
+        self.initial = initial_context(checkout, self.files, projected, client.max_context)
+        self.excerpts = seed_references(checkout, self.files, self.initial)
+        self.payload = {"phase": "implement", "specifications": projected, "open_questions": questions,
+                        "available_paths": self.files}
+        if prerequisites:
+            self.payload["prerequisite_contracts"] = prerequisites
+            self.schema["description"] += " prerequisite_contracts перечисляет уже обработанные зависимости и их точки входа."
+        if peers:
+            self.payload["cycle_contracts"] = peers
+            self.schema["description"] += (
+                " cycle_contracts перечисляет соседние части одной группы, которые будут проверены вместе. "
+                "Реализуй только переданную спецификацию. В сквозных сценариях используй реальные контракты группы."
+            )
+
+    def ask(self, sources, extra, stage, *, require_test_changes=True):
+        payload = {**self.payload, **extra, "files": sources}
+        references = {name: lines for name, lines in self.excerpts.items() if name not in sources}
+        if references:
+            payload["reference_excerpts"] = references
+        self.paths.update(sources)
+        self.paths.update(references)
+        schema = self.schema
+        if not require_test_changes:
+            schema = {**schema, "description": schema["description"] + (
+                " repair_in_place означает, что все предыдущие правки уже применены. "
+                "Верни только исправления относительно переданных исходников. "
+                "Сохрани приёмочные тесты и привяжи все сценарии этой спецификации к рабочим методам."
+            )}
+        print(f"{self.label}: {stage}, исходников {len(sources)} из {len(self.files)}, "
+              f"контекст {len(compact(payload).encode())} байт.", file=sys.stderr)
+        return self.client.ask("generate_code", schema, payload,
+                               lambda answer: check_delivery(answer, self.checkout, self.files, sources, self.expected,
+                                                             self.questions, require_test_changes=require_test_changes))
+
+    def generate(self):
+        context = self.initial
+        reply, patch = self.ask(context, {}, "генерация")
+        for follow_up in range(2):
+            if reply["status"] != "need_context":
+                break
+            requested = {name: text_of(path_in(self.checkout, name).read_bytes()) for name in sorted(set(reply["read"]))}
+            context = {**context, **requested}
+            reply, patch = self.ask(context, {"context_complete": follow_up == 1}, "уточнение исходников")
+        return self.proposal(reply), patch
+
+    def proposal(self, reply):
+        if reply["status"] in ("blocked", "need_context"):
+            raise SkillError(f"{self.label}. {reply['summary']}")
+        return Proposal(self.specs, self.questions, reply, self.paths)
+
+
+def apply_changes(checkout, changes, patch):
+    for name, (before, data) in patch.items():
+        path = path_in(checkout, name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        changes[name] = (changes.get(name, (before, None))[0], data)
+
+
+def undo_changes(checkout, changes):
+    for name, (before, _) in changes.items():
+        path = path_in(checkout, name)
+        if before is None:
+            path.unlink()
+        else:
+            path.write_bytes(before)
+    changes.clear()
+
+
+def generate_proposals(client, checkout, files, specs, questions, prerequisites, changes):
+    split = len(specs) > 1 and len(compact(implementation_specs(specs)).encode()) > client.max_context // 2
+    batches = [[item] for item in specs] if split else [specs]
+    contracts = [contract_reference(item) for item in specs] if split else []
+    if split:
+        print(f"{', '.join(item['feature'] for item in specs)}: генерация по частям с общей проверкой.", file=sys.stderr)
+    proposals = []
+    for batch in batches:
+        batch_features = {item["feature"] for item in batch}
+        scope = {key: value for key, value in questions.items() if key.split("/", 1)[0] in batch_features}
+        peers = [contract for contract in contracts if contract["feature"] not in batch_features]
+        request = ImplementationRequest(client, checkout, set(files) | changes.keys(), batch, scope, prerequisites, peers)
+        proposal, patch = request.generate()
+        apply_changes(checkout, changes, patch)
+        proposals.append(proposal)
+    return proposals
+
+
+def prepare_delivery(client, repo, specs, questions, head, prerequisites):
+    with tempfile.TemporaryDirectory(prefix="fitness-ai-plan-") as folder:
+        checkout, files = repo.snapshot(Path(folder), head)
+        return generate_proposals(client, checkout, files, specs, questions, prerequisites, {})
+
+
+def repair_proposals(client, checkout, files, proposals, prerequisites, changes, diagnostic):
+    diagnostic_paths = diagnostic.replace("\\", "/")
+    owner = next((proposal for proposal in reversed(proposals)
+                  if any(edit["path"] in diagnostic_paths for edit in proposal.reply["edits"])), proposals[-1])
+    in_place = len(proposals) > 1
+    if in_place:
+        repair_names = {edit["path"] for edit in owner.reply["edits"]}
+        available = set(files) | changes.keys()
+        extra = {"repair_in_place": True, "coverage": owner.reply["coverage"]}
     else:
-        assumptions = {**DELIVERY["properties"]["assumptions"], "maxItems": 0}
-    schema = obj(**{**DELIVERY["properties"], "assumptions": assumptions})
-    schema["description"] = ("Полные исходники для правок находятся в files. reference_excerpts содержат выдержки для справки. "
-                             "Запрашивай полный файл из выдержек, только если нужных сведений в ней нет. "
-                             "Уже переданные файлы остаются в контексте при догрузке.")
+        repair_names = {name for name, (before, _) in changes.items() if before is not None}
+        undo_changes(checkout, changes)
+        available = set(files)
+        extra = {"previous": {key: owner.reply[key] for key in ("edits", "coverage", "assumptions")}}
+    repair_names.update(name for name in available if name in diagnostic_paths)
+    needed = {name: text_of(path_in(checkout, name).read_bytes()) for name in sorted(repair_names)}
+    request = ImplementationRequest(client, checkout, available, owner.specs, owner.questions, prerequisites)
+    extra.update(context_complete=True, diagnostic=diagnostic)
+    budget = min(20500, client.max_context // 4)
+    sources = fit_sources(request.initial, max(budget // 3, budget - len(compact(extra).encode())), needed)
+    reply, patch = request.ask(sources, extra, "исправление", require_test_changes=not in_place)
+    if in_place:
+        assumptions = {item["issue"]: item for item in [*owner.reply["assumptions"], *reply["assumptions"]]}
+        reply = {**reply, "assumptions": list(assumptions.values())}
+    replacement = request.proposal(reply)
+    replacement.paths.update(owner.paths)
+    apply_changes(checkout, changes, patch)
+    return [replacement if proposal is owner else proposal for proposal in proposals]
+
+
+def deliver(client, documents, repo, specs, open_questions, head, *, prerequisites=(), prepared=None, prior_methods=()):
+    group = [item["feature"] for item in specs]
     with tempfile.TemporaryDirectory(prefix="fitness-ai-") as folder:
         temporary = Path(folder)
         checkout, files = repo.snapshot(temporary, head)
-        projected_specs = implementation_specs(specs)
-        initial = initial_context(checkout, files, projected_specs, client.max_context)
-        budget = min(20500, client.max_context // 4)
-        request = {"phase": "implement", "specifications": projected_specs, "open_questions": open_questions,
-                   "available_paths": files}
-        excerpts = seed_references(checkout, files, initial)
+        changes = {}
+        if prepared is not None:
+            try:
+                for proposal in prepared:
+                    _, patch = check_delivery(proposal.reply, checkout, set(files) | changes.keys(), proposal.paths,
+                                              scenario_ids(proposal.specs), proposal.questions)
+                    apply_changes(checkout, changes, patch)
+            except SkillError:
+                undo_changes(checkout, changes)
+                print(f"{', '.join(group)}: правки пересеклись с предыдущим коммитом, обновляю запрос.", file=sys.stderr)
+                prepared = None
+        proposals = (prepared if prepared is not None
+                     else generate_proposals(client, checkout, files, specs, open_questions, prerequisites, changes))
 
-        def ask(source_files, extra, stage):
-            payload = {**request, **extra, "files": source_files}
-            reference_only = {name: lines for name, lines in excerpts.items() if name not in source_files}
-            if reference_only:
-                payload["reference_excerpts"] = reference_only
-            print(f"{', '.join(group)}: {stage}, исходников {len(source_files)} из {len(files)}, "
-                  f"контекст {len(compact(payload).encode())} байт.", file=sys.stderr)
-            return client.ask("generate_code", schema, payload,
-                              lambda result: check_delivery(result, checkout, files, source_files, expected, open_questions))
-
-        context = initial
-        plan, patch = ask(context, {}, "генерация")
-        for follow_up in range(2):
-            if plan["status"] != "need_context":
-                break
-            requested = {name: text_of(path_in(checkout, name).read_bytes()) for name in sorted(set(plan["read"]))}
-            context = {**context, **requested}
-            plan, patch = ask(context, {"context_complete": follow_up == 1}, "уточнение исходников")
         for attempt in range(2):
-            if plan["status"] in ("blocked", "need_context"):
-                raise SkillError(plan["summary"])
-            if patch:
-                repo.check_target(head, sorted(patch))
-            for name, (_, data) in patch.items():
-                path = path_in(checkout, name)
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(data)
-            methods = [item["method"] for item in plan["coverage"]]
+            if changes:
+                repo.check_target(head, sorted(changes))
+            coverage = [item for proposal in proposals for item in proposal.reply["coverage"]]
+            methods = list(dict.fromkeys(item["method"] for item in coverage))
+            all_methods = [*methods, *sorted(set(prior_methods) - set(methods))]
             print(f"{', '.join(group)}: запуск приёмочных тестов через dotnet test.", file=sys.stderr)
             try:
-                verify(checkout, temporary / f"results-{attempt}", methods)
+                verify(checkout, temporary / f"results-{attempt}", all_methods)
                 break
             except VerificationError as error:
                 if attempt or not error.diagnostic:
                     raise
-                for name, (before, _) in patch.items():
-                    path = path_in(checkout, name)
-                    if before is None:
-                        path.unlink()
-                    else:
-                        path.write_bytes(before)
                 diagnostic = error.diagnostic.replace(str(checkout), "").strip()
-                repair_names = {name for name, (before, _) in patch.items() if before is not None}
-                diagnostic_paths = diagnostic.replace("\\", "/")
-                repair_names.update(name for name in files if name in diagnostic_paths)
-                needed = {name: text_of(path_in(checkout, name).read_bytes()) for name in sorted(repair_names)}
-                previous = {key: plan[key] for key in ("edits", "coverage", "assumptions")}
-                extra = {"context_complete": True, "previous": previous, "diagnostic": diagnostic}
-                repair_budget = max(budget // 3, budget - len(compact(extra).encode()))
-                context = fit_sources(initial, repair_budget, needed)
-                plan, patch = ask(context, extra, "исправление")
+                proposals = repair_proposals(client, checkout, files, proposals, prerequisites, changes, diagnostic)
 
-        notes = [f"{item['issue']} — {item['choice']} ({item['rationale']})" for item in plan["assumptions"]]
+        paths = {item["path"] for item in coverage} | changes.keys()
+        paths.update(name for proposal in proposals for name in proposal.paths)
+        paths.update(name for name in files if name.endswith(".csproj"))
+        patch = {name: edit for name, edit in changes.items() if edit[0] != edit[1]}
+        notes = [f"{item['issue']} — {item['choice']} ({item['rationale']})"
+                 for proposal in proposals for item in proposal.reply["assumptions"]]
         if not patch:
             if repo.head() != head:
                 raise SkillError("HEAD изменился во время проверки. Запустите скилл снова.")
@@ -460,11 +610,12 @@ def deliver(client, documents, repo, specs, open_questions, head):
             print(f"{', '.join(group)}: код и приёмочные сценарии уже есть, тесты прошли.")
             if notes:
                 print("Допущения по открытым вопросам\n" + "\n".join(notes))
-            return head
-        summary = " ".join(plan["summary"].split())[:150]
+            return DeliveryResult(head, paths, set(methods))
+        summary = ("Реализовать " + ", ".join(group) if len(proposals) > 1
+                   else " ".join(proposals[0].reply["summary"].split()))[:150]
         decisions = [f"{item['feature']}/{decision['open_id']} — {decision['choice']} ({decision['rationale']})"
                      for item in specs for decision in item["spec"]["decisions"]]
-        paragraphs = ["Приёмочные сценарии: " + ", ".join(sorted(expected))]
+        paragraphs = ["Приёмочные сценарии: " + ", ".join(sorted(scenario_ids(specs)))]
         if decisions:
             paragraphs.append("Принятые решения\n" + "\n".join(decisions))
         if notes:
@@ -473,7 +624,33 @@ def deliver(client, documents, repo, specs, open_questions, head):
         body = "\n\n".join(paragraphs)
         commit = repo.commit(head, patch, f"feat({group[0]}): {summary}", body, documents)
         print(f"{commit[:12]} {', '.join(group)}: {summary}")
-        return commit
+        return DeliveryResult(commit, paths, set(methods))
+
+
+def cached_delivery(receipt, head, state, prerequisites):
+    value = read_json(receipt)
+    if isinstance(value, str):
+        return value if value == head and not prerequisites else None
+    if (isinstance(value, dict) and value.get("prerequisites") == fingerprint(prerequisites)
+            and isinstance(value.get("sources"), dict) and isinstance(value.get("methods"), list)
+            and all(state.get(name) == blob for name, blob in value["sources"].items())):
+        return value
+    return None
+
+
+def completed_methods(completed):
+    return {method for value in completed.values() if isinstance(value, dict) for method in value["methods"]}
+
+
+def save_completed(completed, head, state):
+    for receipt, value in completed.items():
+        if isinstance(value, str):
+            updated = head
+        else:
+            updated = {**value, "head": head, "sources": {name: state.get(name) for name in value["sources"]}}
+        if read_json(receipt) != updated:
+            atomic_write(receipt, json_bytes(updated))
+        completed[receipt] = updated
 
 
 def run_code(client, documents, source, args):
@@ -513,6 +690,14 @@ def run_code(client, documents, source, args):
     selected = set(select_features(client, "generate_code", focus, catalog, available))
     if not selected:
         raise SkillError("Нет актуальной спецификации, готовой к генерации кода.")
+    pending = list(selected & available)
+    while pending:
+        feature = pending.pop()
+        for dependency in set(specs[feature]["spec"]["dependencies"]) - selected:
+            selected.add(dependency)
+            if dependency in available:
+                pending.append(dependency)
+
     labels = {"missing": "сначала создайте спецификацию", "stale": "обновите спецификацию"}
     failures = {feature: labels[statuses[feature]] for feature in sorted(selected - available)}
     if not focus.strip() and available != set(all_features):
@@ -522,34 +707,70 @@ def run_code(client, documents, source, args):
         repo = Repository(documents.root)
         repo.ensure_available()
         head = repo.head()
-        successes = []
+        state = repo.project_state(head)
+        completed = {}
         generator = client.signature("generate_code", DELIVERY)
         dependencies = {feature: specs[feature]["spec"]["dependencies"] for feature in selected & available}
-        for group in delivery_groups(selected & available, dependencies):
-            if unavailable := (set().union(*(dependencies[feature] for feature in group)) & failures.keys()):
-                for feature in group:
-                    failures[feature] = f"зависимости ещё не готовы ({', '.join(sorted(unavailable))})"
-                continue
-            delivery = [specs[feature] for feature in group]
-            open_questions = {key: text for feature in group for key, text in questions[feature].items()}
-            receipt = client.cache / "receipts" / f"code-{fingerprint([delivery, open_questions, generator])}.json"
-            if not client.refresh and read_json(receipt) == head:
-                print(f"{', '.join(group)}: результат для текущего HEAD уже проверен.")
-                successes.append(receipt)
-                continue
+        workers = min(getattr(args, "jobs", 1), len(dependencies))
+        with client.request_pool(workers) as pool:
+            for ready in delivery_waves(selected & available, dependencies):
+                jobs = {}
+                for group in ready:
+                    required = set().union(*(dependencies[feature] for feature in group)) - set(group)
+                    if unavailable := required & failures.keys():
+                        for feature in group:
+                            failures[feature] = f"зависимости ещё не готовы ({', '.join(sorted(unavailable))})"
+                        continue
+                    prerequisites = [contract_reference(specs[name]) for name in sorted(required)]
+                    delivery = [specs[feature] for feature in group]
+                    open_questions = {key: text for feature in group for key, text in questions[feature].items()}
+                    receipt = client.cache / "receipts" / f"code-{fingerprint([delivery, open_questions, generator])}.json"
+                    cached = None if client.refresh else cached_delivery(receipt, head, state, prerequisites)
+                    if cached is not None:
+                        completed[receipt] = cached
+                        print(f"{', '.join(group)}: результат из кэша.")
+                    else:
+                        jobs[group] = (delivery, open_questions, prerequisites, receipt)
+
+                if jobs and not shutil.which("dotnet"):
+                    raise SkillError("Для проверки приёмочных тестов нужен dotnet из PATH.")
+                prepared = {}
+                if workers > 1 and len(jobs) > 1:
+                    prepared = {group: pool.submit(prepare_delivery, client, repo, delivery, open_questions, head, prerequisites)
+                                for group, (delivery, open_questions, prerequisites, _) in jobs.items()}
+                for group, (delivery, open_questions, prerequisites, receipt) in jobs.items():
+                    if open_questions:
+                        print(f"{', '.join(group)}: генерация по спецификации с открытыми вопросами ({len(open_questions)}).")
+                    try:
+                        proposal = prepared[group].result() if group in prepared else None
+                        result = deliver(client, documents, repo, delivery, open_questions, head, prerequisites=prerequisites,
+                                         prepared=proposal, prior_methods=completed_methods(completed))
+                    except (SkillError, OSError) as error:
+                        if repo.head() != head:
+                            raise SkillError("HEAD изменился во время генерации. Запустите скилл снова.") from error
+                        for feature in group:
+                            failures[feature] = str(error)
+                        continue
+                    if result.head != head:
+                        head = result.head
+                        state = repo.project_state(head)
+                    completed[receipt] = {"head": head, "prerequisites": fingerprint(prerequisites),
+                                          "sources": {name: state.get(name) for name in sorted(result.paths)},
+                                          "methods": sorted(result.methods)}
+                    save_completed(completed, head, state)
+
+        if any(isinstance(value, dict) and value.get("head") != head for value in completed.values()):
             if not shutil.which("dotnet"):
                 raise SkillError("Для проверки приёмочных тестов нужен dotnet из PATH.")
-            if open_questions:
-                print(f"{', '.join(group)}: генерация по спецификации с открытыми вопросами ({len(open_questions)}).")
-            try:
-                head = deliver(client, documents, repo, delivery, open_questions, head)
-            except (SkillError, OSError) as error:
-                for feature in group:
-                    failures[feature] = str(error)
-                head = repo.head()
-                continue
-            successes.append(receipt)
-            for completed in successes:
-                atomic_write(completed, json_bytes(head))
+            with tempfile.TemporaryDirectory(prefix="fitness-ai-tests-") as folder:
+                checkout, _ = repo.snapshot(Path(folder), head)
+                print("Проверка результатов из кэша на текущем HEAD.", file=sys.stderr)
+                verify(checkout, Path(folder) / "results", sorted(completed_methods(completed)))
+                if repo.head() != head:
+                    raise SkillError("HEAD изменился во время проверки. Запустите скилл снова.")
+                documents.ensure_current()
+                save_completed(completed, head, state)
+        if repo.head() != head:
+            raise SkillError("HEAD изменился во время генерации. Запустите скилл снова.")
     if failures:
         raise SkillError("\n".join(f"{feature}: {message}" for feature, message in failures.items()))

@@ -10,8 +10,10 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
+from threading import Event
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -228,8 +230,9 @@ class Documents:
 
 
 class Codex:
-    def __init__(self, timeout=240):
+    def __init__(self, timeout=240, cancelled=None):
         self.timeout = timeout
+        self.cancelled = cancelled
 
     @staticmethod
     def environment():
@@ -241,23 +244,29 @@ class Codex:
         return {name: value for name, value in os.environ.items() if name in allowed or name.upper() in allowed}
 
     @staticmethod
-    def run(args, directory, env, *, data=None, timeout=15):
+    def run(args, directory, env, *, data=None, timeout=15, cancelled=None):
         with subprocess.Popen(args, cwd=directory, env=env, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=os.name == "posix") as process:
             started = time.monotonic()
+            reported = 0
+            interval = 1 if cancelled is not None else 60
             try:
                 while True:
+                    if cancelled is not None and cancelled.is_set():
+                        raise CancelledError()
                     remaining = max(0, timeout - (time.monotonic() - started))
                     try:
-                        stdout, stderr = process.communicate(data, timeout=min(60, remaining))
+                        stdout, stderr = process.communicate(data, timeout=min(interval, remaining))
                         break
                     except subprocess.TimeoutExpired:
                         elapsed = time.monotonic() - started
                         if elapsed >= timeout:
                             raise
                         data = None
-                        print(f"Codex: запрос выполняется {int(elapsed)} с.", file=sys.stderr, flush=True)
-            except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+                        if elapsed >= reported + 60:
+                            print(f"Codex: запрос выполняется {int(elapsed)} с.", file=sys.stderr, flush=True)
+                            reported = elapsed
+            except (subprocess.TimeoutExpired, KeyboardInterrupt, CancelledError) as error:
                 if os.name == "posix":
                     try:
                         os.killpg(process.pid, signal.SIGKILL)
@@ -266,7 +275,7 @@ class Codex:
                 else:
                     process.kill()
                 process.communicate()
-                if isinstance(error, KeyboardInterrupt):
+                if isinstance(error, (KeyboardInterrupt, CancelledError)):
                     raise
                 raise SkillError(f"Codex CLI не завершился за {timeout} с.") from error
             return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
@@ -284,7 +293,8 @@ class Codex:
             directory = Path(folder).resolve()
             if directory.is_relative_to(ROOT) or any((path / ".git").exists() for path in directory.parents):
                 raise SkillError("Для Codex нужен временный каталог за пределами Git-репозитория.")
-            status = self.run([binary, "-c", CODEX_AUTH_STORE, "login", "status"], directory, env)
+            options = {"cancelled": self.cancelled} if self.cancelled is not None else {}
+            status = self.run([binary, "-c", CODEX_AUTH_STORE, "login", "status"], directory, env, **options)
             login = status.stdout + b"\n" + status.stderr
             if status.returncode or not any(line.startswith(b"Logged in using ChatGPT") for line in login.splitlines()):
                 raise SkillError("Для режима codex войдите в Codex CLI через ChatGPT командой codex login.")
@@ -304,7 +314,8 @@ class Codex:
                 args.extend(("-c", setting))
             for feature in CODEX_DISABLED_FEATURES:
                 args.extend(("--disable", feature))
-            result = self.run([*args, "-"], directory, env, data=payload["input"][1]["content"].encode(), timeout=self.timeout)
+            result = self.run([*args, "-"], directory, env, data=payload["input"][1]["content"].encode(),
+                              timeout=self.timeout, **options)
             self.check_run(result, report_usage=report_usage)
             answer = read_json(output)
             if answer is None:
@@ -356,6 +367,20 @@ class Responses:
         self.backend = backend
         self.codex_timeout = codex_timeout
         self.api_credit_exhausted = False
+        self.cancelled = None
+
+    @contextmanager
+    def request_pool(self, workers):
+        pool = ThreadPoolExecutor(max_workers=workers)
+        self.cancelled = Event()
+        try:
+            yield pool
+        except BaseException:
+            self.cancelled.set()
+            raise
+        finally:
+            pool.shutdown(cancel_futures=True)
+            self.cancelled = None
 
     def prompt(self, skill):
         return (self.prompts / f"{skill}.md").read_text(encoding="utf-8")
@@ -391,6 +416,8 @@ class Responses:
         print(f"{provider}: {details} -> {paths}", file=sys.stderr)
 
     def fetch(self, payload, body, backend, schema, check):
+        if self.cancelled is not None and self.cancelled.is_set():
+            raise CancelledError()
         response_path = self.response_path(payload, backend)
         request_path = self.save_request(payload, response_path)
         usage = None
@@ -401,7 +428,7 @@ class Responses:
 
         try:
             if backend == "codex":
-                result = Codex(self.codex_timeout).request(payload, report_usage=report_usage)
+                result = Codex(self.codex_timeout, self.cancelled).request(payload, report_usage=report_usage)
             else:
                 result = self.request(body, report_usage=report_usage)
         except (SkillError, OSError):
@@ -555,6 +582,9 @@ def run_cli(skill, handler, description, *, output=10000, effort="low", read_onl
     parser.add_argument("--max-context-bytes", type=int, default=120000)
     parser.add_argument("--codex-timeout", type=int, default=codex_timeout,
                         help="лимит времени одного запроса к Codex в секундах")
+    if skill in ("generate_specifications", "generate_code"):
+        parser.add_argument("--jobs", type=int, default=2,
+                            help="количество параллельных запросов по независимым задачам (по умолчанию %(default)s)")
     if skill == "process_requirements":
         parser.add_argument("--kind", choices=("auto", "text", "code"), default="auto")
     args = parser.parse_args()
@@ -566,6 +596,8 @@ def run_cli(skill, handler, description, *, output=10000, effort="low", read_onl
         parser.error("минимум 16 выходных токенов и 4096 байт контекста")
     if args.codex_timeout < 1:
         parser.error("--codex-timeout должен быть положительным числом секунд")
+    if getattr(args, "jobs", 1) < 1:
+        parser.error("--jobs должен быть положительным числом")
     try:
         source = read_input(args.input, args.file)
         cache = path_in(ROOT, ".ai/.cache")

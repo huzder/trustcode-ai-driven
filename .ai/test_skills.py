@@ -4,8 +4,10 @@ import os
 import subprocess
 import tempfile
 import unittest
+from concurrent.futures import CancelledError
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from threading import Barrier, Event
 from types import SimpleNamespace
 from unittest.mock import call, patch
 from urllib.error import HTTPError
@@ -265,6 +267,26 @@ class SkillsTest(unittest.TestCase):
         self.assertEqual(process.communicate.call_args_list, [call(b"question", timeout=60), call(None, timeout=30)])
         self.assertIn("выполняется 60 с.", logs.getvalue())
 
+    @unittest.skipUnless(os.name == "posix", "POSIX process groups")
+    def test_cancelled_codex_request_stops_its_subprocess(self):
+        cancelled = Event()
+        args = ["codex", "exec", "-"]
+
+        def communicate(data=None, timeout=None):
+            if timeout is not None:
+                cancelled.set()
+                raise subprocess.TimeoutExpired(args, timeout)
+            return b"", b""
+
+        with patch.object(subprocess, "Popen") as spawn, patch.object(os, "killpg") as kill:
+            process = spawn.return_value.__enter__.return_value
+            process.pid = 42
+            process.communicate.side_effect = communicate
+            with self.assertRaises(CancelledError):
+                Codex.run(args, self.root, {}, data=b"question", timeout=90, cancelled=cancelled)
+        kill.assert_called_once_with(42, skill_runtime.signal.SIGKILL)
+        self.assertEqual(process.communicate.call_args_list, [call(b"question", timeout=1), call()])
+
     def test_rejected_reply_is_traceable_and_not_reused(self):
         client = Responses(PROMPTS, self.cache, backend="codex")
         invalid = {"features": "booking", "reason": "wrong shape"}
@@ -449,6 +471,29 @@ class SkillsTest(unittest.TestCase):
         saved = self.docs().load("docs/specifications/schedule.json")
         self.assertEqual(saved["spec"]["dependencies"], ["booking"])
 
+    def test_bulk_specifications_run_independent_requests_in_parallel(self):
+        records = apply_ingest({"additions": [addition(f"Read {name}", feature=name) for name in ("booking", "schedule")]},
+                               {}, "requirements.md", "origin", 1, 1, "text")
+        write_knowledge(self.docs(), {}, records)
+        barrier = Barrier(2, timeout=5)
+
+        def reply(body, *, report_usage=None):
+            context = json.loads(json.loads(body)["input"][1]["content"])
+            feature = context["feature"]
+            key, = [item["id"] for item in context["knowledge"] if item["feature"] == feature]
+            barrier.wait()
+            return {"title": feature, "summary": f"Read {feature}", "rules": [], "gaps": [], "decisions": [], "dependencies": [],
+                    "contracts": [{"name": f"GET /{feature}", "inputs": [], "outcomes": ["200"], "knowledge": [key]}],
+                    "scenarios": [{"id": "works", "given": [], "when": "Read", "then": ["200"], "knowledge": [key]}]}
+
+        args = SimpleNamespace(jobs=2)
+        with patch.object(Responses, "request", side_effect=reply) as api, redirect_stdout(io.StringIO()):
+            run_specifications(self.client, self.docs(), ("inline", ""), args)
+            run_specifications(self.client, self.docs(), ("inline", ""), args)
+            self.assertEqual(api.call_count, 2)
+        self.assertEqual(sorted(path.stem for path in (self.root / "docs/specifications").glob("*.json")),
+                         ["booking", "schedule"])
+
     def test_specification_request_in_natural_language_selects_one_matching_function(self):
         requested = "создай спецификацию на расчет загруженности залов"
         knowledge = apply_ingest({"additions": [
@@ -502,6 +547,33 @@ class SkillsTest(unittest.TestCase):
         (self.root / "README.md").write_bytes(b"# Staged\n")
         repo.git("add", "README.md")
         return repo
+
+    def write_graph_specs(self, dependencies, padding=0):
+        records = apply_ingest({"additions": [addition(f"Read {name}", feature=name) for name in dependencies]},
+                               {}, "requirements.md", "origin", 1, 1, "text")
+        write_knowledge(self.docs(), {}, records)
+        paths = {}
+        for feature, edges in dependencies.items():
+            key = next(key for key, item in records.items() if item["feature"] == feature)
+            context, _ = spec_context(records, feature, sorted(dependencies))
+            paths[feature] = self.root / f"docs/specifications/{feature}.json"
+            atomic_write(paths[feature], json_bytes({
+                "version": 1, "feature": feature, "generator": "test", "knowledge_hash": knowledge_hash(context), "blockers": [],
+                "spec": {"title": feature, "summary": feature + " " + "x" * padding, "dependencies": edges,
+                         "rules": [], "gaps": [], "decisions": [],
+                         "contracts": [{"name": f"GET /{feature}", "inputs": [], "outcomes": ["200"], "knowledge": [key]}],
+                         "scenarios": [{"id": "works", "given": [], "when": "Read", "then": ["200"], "knowledge": [key]}]}}))
+        return paths
+
+    def graph_proposal(self, feature, data):
+        test = f"WebApi.Tests/{feature}.cs"
+        edits = []
+        if test not in data["available_paths"]:
+            edits = [{"op": "create", "path": f"WebApi/{feature}.cs", "before": "", "after": f"class {feature} {{}}"},
+                     {"op": "create", "path": test, "before": "", "after": "void Works() {}"}]
+        return {"status": "implement" if edits else "already_implemented", "summary": f"Implement {feature}",
+                "read": [], "edits": edits, "assumptions": [],
+                "coverage": [{"case": f"{feature}/works", "path": test, "method": f"WebApi.Tests.{feature}.Works"}]}
 
     def test_pipeline_groups_commits_and_skips_repeat_requests(self):
         repo = self.init_repo()
@@ -573,6 +645,138 @@ class SkillsTest(unittest.TestCase):
         self.assertEqual(repo.git("diff", "--cached", "--name-only").strip(), b"README.md")
         self.assertEqual(repo.git("show", "HEAD:README.md"), b"# Before\n")
         self.assertIn(b"WebApi.Tests/booking.cs", repo.git("diff", "--name-only", original_head, "HEAD"))
+
+    def test_code_graph_reuses_shared_dependency_and_only_rebuilds_affected_nodes(self):
+        repo = self.init_repo()
+        start = repo.head()
+        paths = self.write_graph_specs({"shared": [], "booking": ["shared"], "schedule": ["shared"],
+                                        "integration": ["booking", "schedule"], "unrelated": []})
+        barrier = Barrier(2, timeout=5)
+        calls = []
+
+        def model(body, *, report_usage=None):
+            data = json.loads(json.loads(body)["input"][1]["content"])
+            feature = data["specifications"][0]["feature"]
+            calls.append(feature)
+            answer = self.graph_proposal(feature, data)
+            if feature in ("booking", "schedule") and calls.count(feature) == 1:
+                self.assertEqual(data["files"]["WebApi/Program.cs"], "// base\n")
+                self.assertEqual([entry["feature"] for entry in data["prerequisite_contracts"]], ["shared"])
+                self.assertIn("WebApi/shared.cs", data["available_paths"])
+                barrier.wait()
+                answer["edits"].append({"op": "replace", "path": "WebApi/Program.cs", "before": "// base",
+                                        "after": f"// base\n// {feature}"})
+            if feature == "integration":
+                self.assertTrue({"WebApi/booking.cs", "WebApi/schedule.cs"} <= set(data["available_paths"]))
+            return answer
+
+        def verify_snapshot(checkout, results, methods):
+            if (checkout / "WebApi/integration.cs").exists():
+                self.assertTrue((checkout / "WebApi/booking.cs").is_file())
+                self.assertTrue((checkout / "WebApi/schedule.cs").is_file())
+                self.assertIn("// booking", (checkout / "WebApi/Program.cs").read_text())
+                self.assertIn("// schedule", (checkout / "WebApi/Program.cs").read_text())
+
+        source = ("inline", "integration")
+        args = SimpleNamespace(jobs=2)
+        with patch.object(Responses, "request", side_effect=model), \
+                patch.object(code_generation, "verify", side_effect=verify_snapshot) as tests, \
+                patch.object(code_generation.shutil, "which", return_value="/fake/dotnet"), redirect_stdout(io.StringIO()):
+            run_code(self.client, self.docs(), source, args)
+            self.assertEqual(calls[0], "shared")
+            self.assertCountEqual(calls[1:3], ["booking", "schedule"])
+            self.assertEqual(calls[3:], ["integration"])
+            self.assertEqual(tests.call_count, 4)
+            run_code(self.client, self.docs(), source, args)
+            self.assertEqual(len(calls), 4)
+            self.assertEqual(tests.call_count, 4)
+
+            path = self.root / "WebApi/Unrelated.cs"
+            atomic_write(path, b"class Other {}\n")
+            repo.git("add", "--", "WebApi/Unrelated.cs")
+            repo.git("commit", "--only", "-qm", "Add unrelated source", "--", "WebApi/Unrelated.cs")
+            run_code(self.client, self.docs(), source, args)
+            self.assertEqual(len(calls), 4)
+            self.assertEqual(tests.call_count, 5)
+            self.assertEqual(len(tests.call_args.args[2]), 4)
+
+            shared = json.loads(paths["shared"].read_bytes())
+            shared["spec"]["contracts"][0]["outcomes"] = ["200 with metadata"]
+            atomic_write(paths["shared"], json_bytes(shared))
+            run_code(self.client, self.docs(), source, args)
+            self.assertEqual(calls[4], "shared")
+            self.assertCountEqual(calls[5:], ["booking", "schedule"])
+
+            paths["shared"].unlink()
+            with self.assertRaisesRegex(SkillError, "integration: зависимости ещё не готовы"):
+                run_code(self.client, self.docs(), source, args)
+            self.assertEqual(len(calls), 7)
+
+        self.assertEqual(repo.git("rev-list", "--count", f"{start}..HEAD").strip(), b"5")
+        self.assertEqual(repo.git("diff", "--cached", "--name-only").strip(), b"README.md")
+
+    def test_code_graph_regenerates_unmergeable_proposal_against_new_head(self):
+        repo = self.init_repo()
+        self.write_graph_specs({"booking": [], "schedule": []})
+        seen = []
+
+        def model(body, *, report_usage=None):
+            data = json.loads(json.loads(body)["input"][1]["content"])
+            feature = data["specifications"][0]["feature"]
+            before = data["files"]["WebApi/Program.cs"]
+            seen.append((feature, before))
+            result = self.graph_proposal(feature, data)
+            result["edits"].append({"op": "replace", "path": "WebApi/Program.cs", "before": before,
+                                    "after": f"// {feature}\n"})
+            return result
+
+        with patch.object(Responses, "request", side_effect=model), patch.object(code_generation, "verify") as tests, \
+                patch.object(code_generation.shutil, "which", return_value="/fake/dotnet"), redirect_stdout(io.StringIO()):
+            run_code(self.client, self.docs(), ("inline", ""), SimpleNamespace(jobs=2))
+        self.assertCountEqual(seen[:2], [("booking", "// base\n"), ("schedule", "// base\n")])
+        self.assertEqual(seen[2:], [("schedule", "// booking\n")])
+        self.assertEqual(tests.call_count, 2)
+        self.assertEqual(repo.git("show", "HEAD:WebApi/Program.cs"), b"// schedule\n")
+
+    def test_large_cycle_is_assembled_and_repaired_as_one_commit(self):
+        repo = self.init_repo()
+        start = repo.head()
+        self.write_graph_specs({"booking": ["schedule"], "schedule": ["booking"]}, padding=6200)
+        self.client.max_context = 20000
+        seen = []
+
+        def model(body, *, report_usage=None):
+            data = json.loads(json.loads(body)["input"][1]["content"])
+            selected, = data["specifications"]
+            feature = selected["feature"]
+            seen.append(feature)
+            result = self.graph_proposal(feature, data)
+            if data.get("repair_in_place"):
+                self.assertEqual(feature, "schedule")
+                self.assertIn("WebApi.Tests/booking.cs", data["available_paths"])
+                return {**result, "status": "implement", "edits": [
+                    {"op": "replace", "path": "WebApi/schedule.cs", "before": "class schedule {}", "after": "class schedule { }"}]}
+            neighbor, = data["cycle_contracts"]
+            self.assertNotEqual(feature, neighbor["feature"])
+            if feature == "schedule":
+                self.assertIn("WebApi/booking.cs", data["available_paths"])
+            return result
+
+        def verify_snapshot(checkout, results, methods):
+            self.assertTrue((checkout / "WebApi.Tests/booking.cs").is_file())
+            self.assertTrue((checkout / "WebApi.Tests/schedule.cs").is_file())
+            self.assertCountEqual(methods, ["WebApi.Tests.booking.Works", "WebApi.Tests.schedule.Works"])
+            if results.name == "results-0":
+                raise VerificationError("Compilation failed", "WebApi/schedule.cs(1,1): error CS1002: ; expected")
+
+        with patch.object(Responses, "request", side_effect=model), \
+                patch.object(code_generation, "verify", side_effect=verify_snapshot) as tests, \
+                patch.object(code_generation.shutil, "which", return_value="/fake/dotnet"), redirect_stdout(io.StringIO()):
+            run_code(self.client, self.docs(), ("inline", "booking"), SimpleNamespace(jobs=2))
+        self.assertEqual(seen, ["booking", "schedule", "schedule"])
+        self.assertEqual(tests.call_count, 2)
+        self.assertEqual(repo.git("rev-list", "--count", f"{start}..HEAD").strip(), b"1")
+        self.assertEqual(repo.git("show", "HEAD:WebApi/schedule.cs"), b"class schedule { }\n")
 
     def test_code_generation_commits_a_draft_with_open_questions_and_gaps(self):
         repo = self.init_repo()
@@ -719,7 +923,7 @@ class SkillsTest(unittest.TestCase):
         with patch.object(repo, "snapshot", side_effect=snapshot), patch.object(repo, "check_target"), \
                 patch.object(repo, "commit", return_value="new-head"), patch.object(Responses, "request", side_effect=model), \
                 patch.object(code_generation, "verify", side_effect=[diagnostics, None]), redirect_stdout(io.StringIO()):
-            self.assertEqual(code_generation.deliver(self.client, self.docs(), repo, [spec], {}, "head"), "new-head")
+            self.assertEqual(code_generation.deliver(self.client, self.docs(), repo, [spec], {}, "head").head, "new-head")
         self.assertEqual(len(calls), 3)
 
     @unittest.skipIf(os.name == "nt", "POSIX Git hook")

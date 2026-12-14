@@ -1,5 +1,6 @@
 import re
 import sys
+from concurrent.futures import as_completed
 
 from knowledge import feature_name, features, public_knowledge, read_knowledge, references, sorted_unique
 from skill_runtime import INTEGER, STRING, SkillError, array, choice, fingerprint, obj, validate
@@ -138,6 +139,26 @@ def load_spec(documents, feature):
     return value
 
 
+def generate_specification(client, feature, context, pertinent, signature, index, total):
+    print(f"Спецификация {index}/{total} {feature}, записей знаний {len(pertinent)}.", file=sys.stderr)
+    all_features = context["feature_ids"]
+    try:
+        result = client.ask("generate_specifications", spec_schema(pertinent, feature, all_features),
+                            {"phase": "specify", **context},
+                            lambda result: check_spec(result, pertinent, feature, all_features), cached_schema=SPEC)
+    except (SkillError, OSError) as error:
+        raise SkillError(f"Спецификация {feature}. {error}") from error
+    blockers = result.pop("blockers")
+    return {"version": 1, "feature": feature, "knowledge_hash": knowledge_hash(context), "generator": signature,
+            "blockers": blockers, "spec": result}
+
+
+def report_specification(value, state):
+    blocked = len(value["blockers"]) + len(value["spec"]["gaps"])
+    note = f", открытых блокеров {blocked}" if blocked else ""
+    print(f"Спецификация {value['feature']} {state}{note}.", flush=True)
+
+
 def run_specifications(client, documents, source, args):
     _, focus = source
     records = read_knowledge(documents)
@@ -156,28 +177,35 @@ def run_specifications(client, documents, source, args):
         catalog.append({"feature": feature, "entrypoints": sorted(entrypoints), "examples": examples})
     selected = select_features(client, "select_specifications", focus, catalog)
     signature = client.signature("generate_specifications", SPEC)
+    jobs = {}
     for index, feature in enumerate(selected, 1):
         context, pertinent = spec_context(records, feature, all_features)
-        digest = knowledge_hash(context)
-        name = f"docs/specifications/{feature}.json"
         old = load_spec(documents, feature)
-        if (not client.refresh and old and old["knowledge_hash"] == digest and old["generator"] == signature
+        if (not client.refresh and old and old["knowledge_hash"] == knowledge_hash(context) and old["generator"] == signature
                 and set(old["spec"]["dependencies"]) <= set(all_features)):
-            value, state = old, "актуальна"
+            report_specification(old, "актуальна")
         else:
-            print(f"Спецификация {index}/{len(selected)} {feature}, записей знаний {len(pertinent)}.", file=sys.stderr)
-            schema = spec_schema(pertinent, feature, all_features)
-            try:
-                result = client.ask("generate_specifications", schema, {"phase": "specify", **context},
-                                    lambda result: check_spec(result, pertinent, feature, all_features), cached_schema=SPEC)
-            except SkillError as error:
-                raise SkillError(f"Спецификация {feature}. {error}") from error
-            blockers = result.pop("blockers")
-            value = {"version": 1, "feature": feature, "knowledge_hash": digest, "generator": signature,
-                     "blockers": blockers, "spec": result}
-            documents.publish({name: value})
-            state = "записана"
-        blocked = len(value["blockers"]) + len(value["spec"]["gaps"])
-        note = f", открытых блокеров {blocked}" if blocked else ""
-        print(f"Спецификация {feature} {state}{note}.", flush=True)
+            jobs[feature] = (feature, context, pertinent, signature, index, len(selected))
+
+    def publish(value):
+        documents.publish({f"docs/specifications/{value['feature']}.json": value})
+        report_specification(value, "записана")
+
+    workers = min(len(jobs), getattr(args, "jobs", 1))
+    if workers < 2:
+        for task in jobs.values():
+            publish(generate_specification(client, *task))
+    else:
+        failures = {}
+        with client.request_pool(workers) as pool:
+            pending = {pool.submit(generate_specification, client, *task): feature for feature, task in jobs.items()}
+            for future in as_completed(pending):
+                try:
+                    value = future.result()
+                except SkillError as error:
+                    failures[pending[future]] = str(error)
+                else:
+                    publish(value)
+        if failures:
+            raise SkillError("\n".join(failures[feature] for feature in sorted(failures)))
     documents.ensure_current()
