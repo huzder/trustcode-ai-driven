@@ -75,6 +75,75 @@
   {
     "category": "requirements",
     "delegated": false,
+    "feature": "waitlist",
+    "id": "k-19ef78743d3b8c3d856a",
+    "links": [
+      "k-1183ee375b725f2a34f8",
+      "k-92cd5388a0b7ae1a5d67",
+      "k-b259ea6df5ddd20e875f",
+      "k-c3ce39f5d76cfbed1847",
+      "k-d30c374db5bc5c4e6f83",
+      "k-da3c73d8e27c40ed0b04"
+    ],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "c9b3426427f8e9dafb5115a46548a910a6add0872f2dae2614472329a5861aed",
+        "first": 9,
+        "label": "composite:c9b3426427f8e9dafb51",
+        "last": 9
+      }
+    ],
+    "text": "Контракт восьми эндпоинтов не предоставляет способа получить `id` брони из результата автозаписи: в расписании её места входят в агрегат `mySeats`, вступление возвращает `id` записи очереди, а отмена брони — `id` отменённой брони. Для чтения, изменения или отмены автоматически созданной брони её `id` нужно узнать отдельно."
+  },
+  {
+    "category": "requirements",
+    "delegated": false,
+    "feature": "enrollment",
+    "id": "k-1cc6fa554f6cd07b6f0c",
+    "links": [
+      "k-16dcee101289b666f060",
+      "k-c09fc0e3bd640a58ea8f",
+      "k-da3c73d8e27c40ed0b04"
+    ],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "c9b3426427f8e9dafb5115a46548a910a6add0872f2dae2614472329a5861aed",
+        "first": 3,
+        "label": "composite:c9b3426427f8e9dafb51",
+        "last": 3
+      }
+    ],
+    "text": "Если бронь создана на 2 места и успешно изменена на 3, допущенный повтор исходного `POST /enrollments` с тем же `Idempotency-Key` и телом возвращает сохранённый `201` с `seats: 2`. `GET /enrollments/{id}` для того же `id` показывает `seats: 3`: повтор не откатывает изменение."
+  },
+  {
+    "category": "requirements",
+    "delegated": false,
+    "feature": "enrollment",
+    "id": "k-2441f91ae4cce8a186f5",
+    "links": [
+      "k-16dcee101289b666f060",
+      "k-2a28ac4045d93323191a",
+      "k-ec353907b5cc2e691451"
+    ],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "c9b3426427f8e9dafb5115a46548a910a6add0872f2dae2614472329a5861aed",
+        "first": 2,
+        "label": "composite:c9b3426427f8e9dafb51",
+        "last": 2
+      }
+    ],
+    "text": "Для двух одновременно допущенных запросов `POST /enrollments` от одного клиента с одинаковыми `Idempotency-Key` и телом при успешном создании оба ответа возвращают `201` с одним и тем же `id`; места занимаются и посещения списываются один раз, даже если ресурсов хватает на две отдельные брони."
+  },
+  {
+    "category": "requirements",
+    "delegated": false,
     "feature": "class-cancellation",
     "id": "k-2527b4eed67a5deafe56",
     "links": [
@@ -123,6 +192,29 @@
       }
     ],
     "text": "`GET /analytics/load` принимает обязательные даты `from` и `to` (обе границы включительно, `to` может равняться `from`, но не быть раньше) и необязательный `roomId: long` (фильтр по залу). Ответ `200` содержит `items` с полями `date` (дата), `room.id: long`, `room.name: string`, `classesCount: int` (число занятий в этом зале за день), `totalCapacity: int` (сумма их вместимостей), `bookedSeats: int` (сумма занятых мест). `400` — нет `from` или `to`, неверен формат дат или `roomId` либо `to` раньше `from`; `403` — роль не `admin`; `429` — превышен лимит частоты."
+  },
+  {
+    "category": "requirements",
+    "delegated": false,
+    "feature": "enrollment",
+    "id": "k-29f77ac50794765d526e",
+    "links": [
+      "k-317b96ad9080dfe662b4",
+      "k-7778bd14743f6c5e5e1a",
+      "k-c77adc65217898927d67",
+      "k-ec353907b5cc2e691451"
+    ],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "c9b3426427f8e9dafb5115a46548a910a6add0872f2dae2614472329a5861aed",
+        "first": 7,
+        "label": "composite:c9b3426427f8e9dafb51",
+        "last": 7
+      }
+    ],
+    "text": "Если у клиента осталось одно посещение, конкурентное создание брони на одно место и увеличение другой брони на одно место не могут оба завершиться успешно без промежуточного пополнения, даже для разных занятий. При прочих выполненных условиях проигравшая операция получает `409` с `reason: pass-exhausted` и не занимает место."
   },
   {
     "category": "requirements",
@@ -232,6 +324,31 @@
       }
     ],
     "text": "У клиента может быть не больше одной активной записи в очереди на одно занятие. Если клиент уже ждёт, вернуть `409` с `reason: already-waiting`. Наличие активных броней не мешает вступить в очередь за дополнительными местами."
+  },
+  {
+    "category": "requirements",
+    "delegated": false,
+    "feature": "enrollment",
+    "id": "k-49d1b362d65eb01ef49c",
+    "links": [
+      "k-2dbff2b82cd791585db7",
+      "k-3256b9da4cdc766663b6",
+      "k-92cd5388a0b7ae1a5d67",
+      "k-da3c73d8e27c40ed0b04",
+      "k-fc10f100c1187c1d3f85",
+      "k-fe640e68a87f6e385ec7"
+    ],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "c9b3426427f8e9dafb5115a46548a910a6add0872f2dae2614472329a5861aed",
+        "first": 5,
+        "label": "composite:c9b3426427f8e9dafb51",
+        "last": 5
+      }
+    ],
+    "text": "Если отмена брони клиента А возвращает ему посещения и в той же операции создаёт активную бронь клиенту Б из очереди, последующие чтения карточек обоих клиентов должны отражать их новые остатки. В частности, `GET /enrollments/{id}` для любой старой брони Б показывает уменьшенный `pass.remainingVisits`; при кэшировании недостаточно обновить только карточку отменённой брони А."
   },
   {
     "category": "requirements",
@@ -389,6 +506,28 @@
   {
     "category": "requirements",
     "delegated": false,
+    "feature": "enrollment",
+    "id": "k-78123a0b74e5e5594fd4",
+    "links": [
+      "k-16dcee101289b666f060",
+      "k-c2e5d70361c31325cbfc",
+      "k-ec353907b5cc2e691451"
+    ],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "c9b3426427f8e9dafb5115a46548a910a6add0872f2dae2614472329a5861aed",
+        "first": 4,
+        "label": "composite:c9b3426427f8e9dafb51",
+        "last": 4
+      }
+    ],
+    "text": "В момент начала не отменённого клубом занятия допущенный повтор ранее успешного `POST /enrollments` с тем же `Idempotency-Key` и телом возвращает сохранённый `201`. При прочих выполненных условиях запрос с тем же телом и новым ключом получает `409` с `reason: class-started`."
+  },
+  {
+    "category": "requirements",
+    "delegated": false,
     "feature": "waitlist",
     "id": "k-7b424838d5b581fd2a2c",
     "links": [
@@ -447,6 +586,30 @@
       }
     ],
     "text": "`GET /analytics/load` доступен только пользователям с ролью `admin`; пользователь с действительным JWT без этой роли получает `403`."
+  },
+  {
+    "category": "requirements",
+    "delegated": false,
+    "feature": "analytics-load",
+    "id": "k-8bca6263cba1c39ecc98",
+    "links": [
+      "k-2dbff2b82cd791585db7",
+      "k-4e1b4bef2bddc26ea3d3",
+      "k-92cd5388a0b7ae1a5d67",
+      "k-b259ea6df5ddd20e875f",
+      "k-fe640e68a87f6e385ec7"
+    ],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "c9b3426427f8e9dafb5115a46548a910a6add0872f2dae2614472329a5861aed",
+        "first": 1,
+        "label": "composite:c9b3426427f8e9dafb51",
+        "last": 1
+      }
+    ],
+    "text": "Если менее чем за 2 часа до начала не отменённого клубом занятия клиент отменяет бронь на 2 места, а оба места в той же операции получает другой клиент из очереди, `bookedSeats` в сводке и `freeSeats` в расписании не меняются. `mySeats` первого клиента уменьшается на 2, второго — увеличивается на 2. Первому клиенту посещения не возвращаются, со второго списываются 2 посещения."
   },
   {
     "category": "requirements",
@@ -790,6 +953,29 @@
       }
     ],
     "text": "При создании брони сумма мест всех активных броней плюс запрошенные `seats` не должна превышать вместимость; успешная операция занимает `seats` мест и списывает `seats` посещений. Причины `409`: `capacity-exceeded` — свободных мест меньше, чем запрошено; `pass-exhausted` — посещений меньше, чем запрошено; `pass-expired` — абонемент просрочен; `class-started` — занятие началось; `class-cancelled` — занятие отменено клубом. При нехватке мест создание брони не ставит клиента в очередь: для вступления есть отдельный запрос."
+  },
+  {
+    "category": "requirements",
+    "delegated": false,
+    "feature": "enrollment",
+    "id": "k-f30530b02157d283fc2c",
+    "links": [
+      "k-2dbff2b82cd791585db7",
+      "k-6210db1624d81ba8bcb4",
+      "k-92cd5388a0b7ae1a5d67",
+      "k-c3ce39f5d76cfbed1847"
+    ],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "c9b3426427f8e9dafb5115a46548a910a6add0872f2dae2614472329a5861aed",
+        "first": 6,
+        "label": "composite:c9b3426427f8e9dafb51",
+        "last": 6
+      }
+    ],
+    "text": "При двух конкурентных допущенных запросах на отмену одной брони успешная отмена даёт обоим `200` с тем же исходным `refundedVisits`. Освобождение мест, возврат посещений и распределение очереди в связи с отменой этой брони не выполняются повторно."
   },
   {
     "category": "requirements",
