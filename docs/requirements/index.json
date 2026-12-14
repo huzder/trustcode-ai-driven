@@ -244,6 +244,53 @@
   {
     "category": "requirements",
     "delegated": false,
+    "feature": "waitlist",
+    "id": "k-5a482603ac9021344690",
+    "links": [
+      "k-2dbff2b82cd791585db7",
+      "k-5ec592e38feaff6b5333",
+      "k-92cd5388a0b7ae1a5d67",
+      "k-96d5872756208d13db29"
+    ],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "6a886dea10eaf935ef9f85b5ebd8fdabc19a10305ffddbeb1da819cb79273a1b",
+        "first": 5,
+        "label": "composite:6a886dea10eaf935ef9f",
+        "last": 5
+      }
+    ],
+    "text": "Если клуб отменил занятие после формирования очереди, последующая отмена существующей брони освобождает её места и полностью возвращает посещения, но не создаёт активную бронь для ожидающего: разрешение отменять старые брони не отменяет запрета на запись на отменённое занятие."
+  },
+  {
+    "category": "requirements",
+    "delegated": false,
+    "feature": "enrollment",
+    "id": "k-5e3846e577da9ba74d84",
+    "links": [
+      "k-16dcee101289b666f060",
+      "k-3482306512aaa6483633",
+      "k-c3ce39f5d76cfbed1847",
+      "k-d361b8cc90711e15a633",
+      "k-da3c73d8e27c40ed0b04"
+    ],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "6a886dea10eaf935ef9f85b5ebd8fdabc19a10305ffddbeb1da819cb79273a1b",
+        "first": 1,
+        "label": "composite:6a886dea10eaf935ef9f",
+        "last": 1
+      }
+    ],
+    "text": "После отмены брони допущенный по лимиту повтор исходного `POST /enrollments` с тем же `Idempotency-Key` и телом возвращает исходный `201` с прежним `id` и `status: active`. Повтор не создаёт и не восстанавливает бронь: `GET /enrollments/{id}` возвращает `status: cancelled`."
+  },
+  {
+    "category": "requirements",
+    "delegated": false,
     "feature": "enrollment",
     "id": "k-6210db1624d81ba8bcb4",
     "links": [
@@ -366,6 +413,29 @@
       }
     ],
     "text": "Если есть ожидающие, места, освобождённые отменой брони, распределяются в порядке вступления в очередь в рамках самой операции отмены. Ожидание превращается в обычную активную бронь без отдельного подтверждения клиента; фоновая обработка не нужна."
+  },
+  {
+    "category": "requirements",
+    "delegated": false,
+    "feature": "waitlist",
+    "id": "k-9dd3e91464c8c7f494ec",
+    "links": [
+      "k-2dbff2b82cd791585db7",
+      "k-5ec592e38feaff6b5333",
+      "k-92cd5388a0b7ae1a5d67",
+      "k-c77adc65217898927d67"
+    ],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "6a886dea10eaf935ef9f85b5ebd8fdabc19a10305ffddbeb1da819cb79273a1b",
+        "first": 6,
+        "label": "composite:6a886dea10eaf935ef9f",
+        "last": 6
+      }
+    ],
+    "text": "При отказе операции отмены брони с автозаписью нельзя сохранить частичные эффекты отмены или распределения мест. Последующие запросы должны видеть прежнее число занятых мест и прежние остатки посещений; в частности, нельзя освободить места и вернуть посещения владельцу, если операция в целом завершилась отказом."
   },
   {
     "category": "requirements",
@@ -655,6 +725,29 @@
       }
     ],
     "text": "Повторный вызов `POST /enrollments/waitlist/{id}/cancel` возвращает `200` с тем же результатом и не меняет состояние."
+  },
+  {
+    "category": "requirements",
+    "delegated": false,
+    "feature": "enrollment",
+    "id": "k-fc10f100c1187c1d3f85",
+    "links": [
+      "k-317b96ad9080dfe662b4",
+      "k-3256b9da4cdc766663b6",
+      "k-da3c73d8e27c40ed0b04",
+      "k-ec353907b5cc2e691451"
+    ],
+    "remaining": "",
+    "resolved_by": [],
+    "sources": [
+      {
+        "digest": "6a886dea10eaf935ef9f85b5ebd8fdabc19a10305ffddbeb1da819cb79273a1b",
+        "first": 2,
+        "label": "composite:6a886dea10eaf935ef9f",
+        "last": 2
+      }
+    ],
+    "text": "После создания новой брони `pass.remainingVisits` должен отражать списание во всех карточках броней клиента, включая отменённые и относящиеся к другим занятиям. При кэшировании недостаточно обновить только карточку непосредственно затронутой брони: остаток посещений общий."
   },
   {
     "category": "requirements",
