@@ -17,7 +17,8 @@ import skill_runtime
 from code_generation import Repository, VerificationError, run_code, verify
 from knowledge import (INITIAL_INGEST, apply_ingest, ingest_schema, read_knowledge, run_ask, run_process, run_reveal,
                        source_kind, static_outline, write_knowledge)
-from skill_runtime import Codex, Documents, OpenAIHTTPError, Responses, SkillError, atomic_write, fingerprint, json_bytes, validate
+from skill_runtime import (Codex, CodexUsageLimit, Documents, OpenAIHTTPError, Responses, SkillError, atomic_write,
+                           fingerprint, json_bytes, validate)
 from specifications import SELECTION, SPEC, knowledge_hash, run_specifications, spec_context, spec_schema
 
 
@@ -203,6 +204,18 @@ class SkillsTest(unittest.TestCase):
             self.assertEqual(client.ask("generate_code", SELECTION, {"phase": "select"}, dict.copy), answer)
             codex.assert_called_once()
             api.assert_not_called()
+
+    def test_codex_cooldown_stops_additional_requests_in_same_run(self):
+        event = {"type": "error", "message": "You’ve hit your usage limit. Upgrade or try again at 9:14 AM."}
+        process = subprocess.CompletedProcess([], 1, (json.dumps(event) + "\n").encode(), b"")
+        with self.assertRaisesRegex(CodexUsageLimit, "9:14 AM"):
+            Codex.check_run(process)
+        client = Responses(PROMPTS, self.cache, backend="codex")
+        with patch.object(Codex, "request", side_effect=CodexUsageLimit("Лимит исчерпан.")) as model:
+            for input_text in ("first", "second"):
+                with self.assertRaises(CodexUsageLimit):
+                    client.ask("generate_code", SELECTION, {"input": input_text}, dict.copy)
+        model.assert_called_once()
 
     def test_codex_backend_sends_only_stdin_and_uses_isolated_profile(self):
         answer = {"features": ["booking"], "reason": "selected"}
@@ -851,6 +864,74 @@ class SkillsTest(unittest.TestCase):
         with self.assertRaisesRegex(SkillError, "проверить подтверждённое поведение"):
             code_generation.check_delivery({**result, "coverage": []}, self.root, [], {}, set(), issues)
 
+    def test_historical_markdown_response_is_revalidated_without_new_request(self):
+        test_path = "WebApi.Tests/GroupClassTests.cs"
+        notes = "DataAccessLayer/GroupClassDecisions.md"
+        answer = {"status": "implement", "summary": "Cover group classes", "read": [], "assumptions": [],
+                  "edits": [{"op": "create", "path": test_path, "before": "", "after": "void Verify() {}"},
+                            {"op": "create", "path": notes, "before": "", "after": "# Decisions"}],
+                  "coverage": [{"case": "group-class/verify", "path": test_path, "method": "WebApi.Tests.GroupClassTests.Verify"}]}
+        context = {"phase": "implement"}
+
+        def old_validation(_):
+            raise SkillError(f"Изменение недопустимо для пути {notes}")
+
+        with patch.object(Responses, "request", return_value=answer) as model, redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(SkillError, "GroupClassDecisions"):
+                self.client.ask("generate_code", code_generation.DELIVERY, context, old_validation)
+            _, changes = self.client.ask(
+                "generate_code", code_generation.DELIVERY, context,
+                lambda result: code_generation.check_delivery(result, self.root, [], {}, {"group-class/verify"}, {}),
+                reconsider_rejected=True)
+            model.assert_called_once()
+        self.assertIn(notes, changes)
+
+    def test_generation_repairs_rejected_edit_before_testing(self):
+        paths = self.write_graph_specs({"booking": []})
+        specs = [json.loads(paths["booking"].read_bytes())]
+        request = code_generation.ImplementationRequest(self.client, self.root, [], specs, {}, [])
+        seen = []
+
+        def model(body, *, report_usage=None):
+            context = json.loads(json.loads(body)["input"][1]["content"])
+            seen.append(context)
+            reply = self.graph_proposal("booking", context)
+            if len(seen) == 1:
+                reply["edits"].append({"op": "create", "path": "docs/knowledge.md", "before": "", "after": "# Notes"})
+            else:
+                self.assertIn("Изменение недопустимо для пути docs/knowledge.md", context["validation_error"])
+            return reply
+
+        with patch.object(Responses, "request", side_effect=model) as api:
+            proposal, changes = request.generate()
+        self.assertEqual(api.call_count, 2)
+        self.assertEqual(proposal.reply["status"], "implement")
+        self.assertNotIn("docs/knowledge.md", changes)
+
+    def test_build_contract_gets_readme_as_reference(self):
+        paths = self.write_graph_specs({"test-infrastructure": []})
+        item = json.loads(paths["test-infrastructure"].read_bytes())
+        item["spec"]["contracts"][0]["name"] = "Сборка и запуск по `README`"
+        atomic_write(self.root / "README.md", b"dotnet run --project WebApi\n")
+        request = code_generation.ImplementationRequest(self.client, self.root, [], [item], {}, [])
+        self.assertEqual(request.initial["README.md"], "dotnet run --project WebApi\n")
+        self.assertIn("README.md", request.files)
+        self.assertFalse(code_generation.project_file("README.md"))
+
+    def test_legacy_receipt_survives_skill_commit_only(self):
+        repo = self.init_repo()
+        receipt = self.cache / "receipt.json"
+        atomic_write(receipt, json_bytes(repo.head()))
+        atomic_write(self.root / ".ai/generate_code.py", b"# generator update\n")
+        repo.git("add", "--", ".ai/generate_code.py")
+        repo.git("commit", "--only", "-qm", "Update skill", "--", ".ai/generate_code.py")
+        head = repo.head()
+        self.assertIsNotNone(code_generation.cached_delivery(receipt, repo, head, repo.project_state(head), []))
+        atomic_write(self.root / "WebApi/Program.cs", b"// changed application\n")
+        repo.git("commit", "--only", "-qm", "Change application", "--", "WebApi/Program.cs")
+        head = repo.head()
+        self.assertIsNone(code_generation.cached_delivery(receipt, repo, head, repo.project_state(head), []))
+
     def test_code_context_selects_related_entities_and_omits_unrelated_sources(self):
         files = {"WebApi/Program.cs": "app.Run();", "WebApi/Controllers/AnalyticsController.cs": "class AnalyticsController {}",
                  "DataAccessLayer/Entities/Class.cs": "class Class { public Enrollment Enrollment { get; set; } }",
@@ -902,6 +983,7 @@ class SkillsTest(unittest.TestCase):
             request = json.loads(json.loads(body)["input"][1]["content"])
             calls.append(request)
             base = {"status": "implement", "summary": "Report load", "read": [], "edits": [], "coverage": [], "assumptions": []}
+            coverage = [{"case": f"{feature}/load", "path": test_path, "method": "WebApi.Tests.AnalyticsTests.Reads"}]
             if len(calls) == 1:
                 self.assertIn(harness, request["files"])
                 self.assertNotIn(seeder, request["files"])
@@ -910,21 +992,27 @@ class SkillsTest(unittest.TestCase):
                 self.assertEqual(request["files"], {**calls[0]["files"], seeder: sources[seeder]})
             else:
                 self.assertIn("diagnostic", request)
-                self.assertIn("previous", request)
+                self.assertTrue(request["repair_in_place"])
                 self.assertNotIn(seeder, request["files"])
+                before = "class AnalyticsController { }" if len(calls) == 3 else "class AnalyticsController {  }"
+                self.assertEqual(request["files"][controller], before + "\n")
+                return {**base, "edits": [
+                    {"op": "replace", "path": controller, "before": before, "after": f"class AnalyticsController {{{' ' * (len(calls) - 1)}}}"}],
+                    "coverage": coverage}
             self.assertEqual(request["files"][controller], sources[controller])
             return {**base, "edits": [
                         {"op": "replace", "path": controller, "before": "class AnalyticsController {}", "after": "class AnalyticsController { }"},
                         {"op": "create", "path": test_path, "before": "", "after": "void Reads() {}\n"}],
-                    "coverage": [{"case": f"{feature}/load", "path": test_path, "method": "WebApi.Tests.AnalyticsTests.Reads"}]}
+                    "coverage": coverage}
 
         repo = Repository(self.root)
-        diagnostics = VerificationError("Compilation failed", f"{controller}(1,1): error CS1002: ; expected")
+        compile_failure = VerificationError("Compilation failed", f"{controller}(1,1): error CS1002: ; expected", stage="compile")
+        test_failure = VerificationError("Tests failed", "Expected: <200>. Actual: <500>.")
         with patch.object(repo, "snapshot", side_effect=snapshot), patch.object(repo, "check_target"), \
                 patch.object(repo, "commit", return_value="new-head"), patch.object(Responses, "request", side_effect=model), \
-                patch.object(code_generation, "verify", side_effect=[diagnostics, None]), redirect_stdout(io.StringIO()):
+                patch.object(code_generation, "verify", side_effect=[compile_failure, test_failure, None]), redirect_stdout(io.StringIO()):
             self.assertEqual(code_generation.deliver(self.client, self.docs(), repo, [spec], {}, "head").head, "new-head")
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls), 4)
 
     @unittest.skipIf(os.name == "nt", "POSIX Git hook")
     def test_failed_commit_restores_generated_files_and_index(self):
@@ -948,6 +1036,25 @@ class SkillsTest(unittest.TestCase):
         with patch.object(code_generation, "command", return_value=subprocess.CompletedProcess([], 0, b"", b"")):
             with self.assertRaisesRegex(VerificationError, "Tests.Booking.Reserve"):
                 verify(self.root, self.root / "reports", ["Tests.Booking.Reserve"])
+
+    def test_failed_trx_exposes_assertion_and_database_error_to_repair(self):
+        reports = self.root / "reports"
+        reports.mkdir()
+        (reports / "failure.trx").write_text(
+            '<TestRun><UnitTest id="1"><TestMethod className="WebApi.Tests.MembershipTests" name="Reserve"/></UnitTest>'
+            '<UnitTestResult testId="1" outcome="Failed"><Output><ErrorInfo>'
+            '<Message>Expected: Conflict. Actual: InternalServerError.</Message>'
+            f'<StackTrace>at Reserve in {self.root}/WebApi.Tests/MembershipTests.cs:line 82</StackTrace>'
+            '</ErrorInfo><StdOut> ---&gt; Npgsql.PostgresException: 40001: could not serialize access'
+            '</StdOut></Output></UnitTestResult></TestRun>', encoding="utf-8")
+        output = subprocess.CompletedProcess([], 1, b"  Failed Reserve [911 ms]", b"")
+        with patch.object(code_generation, "command", return_value=output):
+            with self.assertRaises(VerificationError) as failure:
+                verify(self.root, reports, ["WebApi.Tests.MembershipTests.Reserve"])
+        self.assertIn("Expected: Conflict. Actual: InternalServerError.", failure.exception.diagnostic)
+        self.assertIn("40001: could not serialize access", failure.exception.diagnostic)
+        self.assertIn("WebApi.Tests/MembershipTests.cs:line 82", failure.exception.diagnostic)
+        self.assertNotIn(str(self.root), failure.exception.diagnostic)
 
 
 if __name__ == "__main__":

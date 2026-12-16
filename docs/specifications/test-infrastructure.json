@@ -40,7 +40,8 @@
     "decisions": [],
     "dependencies": [
       "auth-login",
-      "data-access"
+      "data-access",
+      "enrollment-api"
     ],
     "gaps": [],
     "rules": [

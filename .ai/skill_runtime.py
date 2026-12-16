@@ -50,6 +50,16 @@ class SkillError(Exception):
     pass
 
 
+class RejectedResponse(SkillError):
+    def __init__(self, message, result):
+        super().__init__(message)
+        self.result = result
+
+
+class CodexUsageLimit(SkillError):
+    pass
+
+
 class OpenAIHTTPError(SkillError):
     def __init__(self, status, code):
         self.status = status
@@ -350,6 +360,10 @@ class Codex:
             error_lines = result.stderr.decode(errors="replace").splitlines()
             details = failures[-1] if failures else next((line for line in error_lines if line.startswith(("error:", "Error:"))), "")
             message = " ".join(details.split())[:500]
+            if re.search(r"hit your usage limit|usage_limit_reached", message, re.IGNORECASE):
+                retry = re.search(r"try again at ([^.]+)", message, re.IGNORECASE)
+                note = f" Следующая попытка, по сообщению Codex, после {retry[1]}." if retry else ""
+                raise CodexUsageLimit(f"Лимит запросов Codex исчерпан.{note}")
             raise SkillError(f"Codex CLI завершился с кодом {result.returncode}. {message}".rstrip())
         if not completed:
             raise SkillError("Codex CLI не подтвердил завершение запроса.")
@@ -367,6 +381,7 @@ class Responses:
         self.backend = backend
         self.codex_timeout = codex_timeout
         self.api_credit_exhausted = False
+        self.codex_usage_limit = None
         self.cancelled = None
 
     @contextmanager
@@ -418,6 +433,8 @@ class Responses:
     def fetch(self, payload, body, backend, schema, check):
         if self.cancelled is not None and self.cancelled.is_set():
             raise CancelledError()
+        if backend == "codex" and self.codex_usage_limit:
+            raise CodexUsageLimit(self.codex_usage_limit)
         response_path = self.response_path(payload, backend)
         request_path = self.save_request(payload, response_path)
         usage = None
@@ -431,7 +448,9 @@ class Responses:
                 result = Codex(self.codex_timeout, self.cancelled).request(payload, report_usage=report_usage)
             else:
                 result = self.request(body, report_usage=report_usage)
-        except (SkillError, OSError):
+        except (SkillError, OSError) as error:
+            if isinstance(error, CodexUsageLimit):
+                self.codex_usage_limit = str(error)
             self.log_exchange(backend, request_path, usage=usage, status="ошибка запроса")
             raise
 
@@ -439,16 +458,16 @@ class Responses:
         try:
             validate(result, schema)
             checked = check(result)
-        except SkillError:
+        except SkillError as error:
             rejected = self.cache / "failures" / response_path.name
             atomic_write(rejected, data)
             self.log_exchange(backend, request_path, rejected, usage=usage, status="ответ отклонён")
-            raise
+            raise RejectedResponse(str(error), result) from error
         atomic_write(response_path, data)
         self.log_exchange(backend, request_path, response_path, usage=usage)
         return checked
 
-    def ask(self, skill, schema, context, check, *, max_output=None, effort=None, cached_schema=None):
+    def ask(self, skill, schema, context, check, *, max_output=None, effort=None, cached_schema=None, reconsider_rejected=False):
         prompt = self.prompt(skill)
         payload = {
             "model": MODEL,
@@ -475,9 +494,9 @@ class Responses:
                     try:
                         validate(result, schema)
                         checked = check(result)
-                    except SkillError:
+                    except SkillError as error:
                         self.log_exchange(candidate, request_path, response_path, status="кэш отклонён")
-                        raise
+                        raise RejectedResponse(str(error), result) from error
                     self.log_exchange(candidate, request_path, response_path, status="локальный кэш")
                     return checked
             if cached_schema is not None:
@@ -496,6 +515,23 @@ class Responses:
                     self.save_request(payload, promoted)
                     atomic_write(promoted, json_bytes(result))
                     self.log_exchange(candidate, self.save_request(previous, response_path), response_path, status="локальный кэш")
+                    return checked
+            if reconsider_rejected:
+                for candidate in lookup:
+                    response_path = self.response_path(payload, candidate)
+                    rejected = self.cache / "failures" / response_path.name
+                    result = read_json(rejected)
+                    if result is None:
+                        continue
+                    request_path = self.save_request(payload, response_path)
+                    try:
+                        validate(result, schema)
+                        checked = check(result)
+                    except SkillError as error:
+                        self.log_exchange(candidate, request_path, rejected, status="отклонённый ответ из кэша")
+                        raise RejectedResponse(str(error), result) from error
+                    atomic_write(response_path, json_bytes(result))
+                    self.log_exchange(candidate, request_path, response_path, status="ответ повторно проверен")
                     return checked
 
         try:

@@ -13,13 +13,15 @@ from graphlib import TopologicalSorter
 from pathlib import Path, PurePosixPath
 
 from knowledge import features, read_knowledge
-from skill_runtime import SLUG, STRING, SkillError, array, atomic_write, choice, compact, fingerprint, json_bytes, obj, path_in, read_json
+from skill_runtime import (SLUG, STRING, CodexUsageLimit, RejectedResponse, SkillError, array, atomic_write, choice, compact,
+                           fingerprint, json_bytes, obj, path_in, read_json)
 from specifications import check_spec, knowledge_hash, load_spec, select_features, spec_context
 
 
 PROJECTS = {"Common", "DataAccessLayer", "WebApi", "WebApi.Tests"}
 TEST_PROJECT = "WebApi.Tests"
 SOLUTION = "FitnessClub.sln"
+README = "README.md"
 EDIT = obj(path=STRING, op=choice("create", "replace"), before=STRING, after=STRING)
 COVERAGE = obj(case=STRING, path=STRING, method=STRING)
 ASSUMPTION = obj(issue=STRING, choice=STRING, rationale=STRING)
@@ -39,9 +41,10 @@ SEED_MARKER = re.compile(r"\b(?:(?:Status|CancelledAt|IsCancelled|Role)\s*=|Date
 
 
 class VerificationError(SkillError):
-    def __init__(self, message, diagnostic=""):
+    def __init__(self, message, diagnostic="", stage="tests"):
         super().__init__(message)
         self.diagnostic = diagnostic
+        self.stage = stage
 
 
 def command(args, directory, *, env=None, timeout=45):
@@ -96,9 +99,20 @@ class Repository:
             if entry:
                 metadata, path = entry.split(b"\t", 1)
                 name = os.fsdecode(path)
-                if project_file(name):
+                if project_file(name) or name == README:
                     state[name] = metadata.decode("ascii")
         return state
+
+    def same_application(self, previous, head):
+        if previous == head:
+            return True
+        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", previous):
+            return False
+        try:
+            changed = self.git("diff", "--name-only", "-z", "--no-renames", previous, head, "--")
+        except SkillError:
+            return False
+        return all(path.startswith(b".ai/") for path in changed.split(b"\0") if path)
 
     def check_target(self, head, names):
         self.ensure_available()
@@ -158,7 +172,7 @@ class Repository:
 
 def project_file(name):
     path = PurePosixPath(name)
-    return (len(path.parts) > 1 and path.parts[0] in PROJECTS and path.suffix in (".cs", ".csproj")
+    return (len(path.parts) > 1 and path.parts[0] in PROJECTS and path.suffix in (".cs", ".csproj", ".md")
             and not any(part in ("bin", "obj") or part.startswith(".") for part in path.parts))
 
 
@@ -338,18 +352,9 @@ def check_delivery(result, checkout, files, context, expected, open_questions, *
     return result, patch
 
 
-def verify(checkout, results, methods):
-    env = {**subprocess_env(), "DOTNET_GENERATE_ASPNET_CERTIFICATE": "false"}
-    result = command(["dotnet", "test", SOLUTION, "--nologo", "--logger", "trx", "--results-directory", str(results)],
-                     checkout, env=env, timeout=360)
-    log = (result.stdout + result.stderr).decode(errors="replace")
-    if result.returncode:
-        diagnostics = re.findall(r"(?m)^.*\berror CS\d+:.*$", log)
-        if not diagnostics and not re.search(r"AssemblyInitialize|RedisConnectionException|NpgsqlException", log):
-            diagnostics = re.findall(r"(?m)^\s*Failed [\w.]+\b.*$", log)
-        raise VerificationError(f"dotnet test завершился с кодом {result.returncode}:\n{log[-4500:].strip()}",
-                                "\n".join(sorted(set(diagnostics)))[:3500])
+def read_test_reports(results):
     passed = set()
+    failed = []
     for report in sorted(results.glob("*.trx")):
         try:
             tree = ET.parse(report)
@@ -362,8 +367,55 @@ def verify(checkout, results, methods):
                 class_name = test_method.attrib["className"].split(",", 1)[0]
                 tests[test.attrib["id"]] = f"{class_name}.{test_method.attrib['name']}"
         for item in tree.findall(".//{*}UnitTestResult"):
-            if item.get("outcome") == "Passed" and item.get("testId") in tests:
-                passed.add(tests[item.get("testId")])
+            method = tests.get(item.get("testId"), item.get("testName", "MSTest"))
+            if item.get("outcome") == "Passed":
+                passed.add(method)
+            elif item.get("outcome") != "NotExecuted":
+                failed.append((method, item))
+    return passed, failed
+
+
+def test_diagnostic(failed, checkout):
+    details = []
+    for method, item in sorted(failed, key=lambda entry: entry[0]):
+        output = item.find("{*}Output")
+        if output is None:
+            continue
+        message = output.findtext("{*}ErrorInfo/{*}Message") or ""
+        stack = output.findtext("{*}ErrorInfo/{*}StackTrace") or ""
+        if re.search(r"Assembly\s*Initializ|TestDatabase\.InitializeAsync", message + stack, re.IGNORECASE):
+            return ""
+        details.append(f"{method}: {' '.join(message.split())[:700] or item.get('outcome', 'Failed')}")
+        stdout = output.findtext("{*}StdOut") or ""
+        exceptions = [line.strip() for line in stdout.splitlines()
+                      if re.match(r"^\s*(?:--->\s*)?[\w.]+(?:Exception|Error)(?:\s+\([^)]*\))?:", line)]
+        details.extend(list(dict.fromkeys(exceptions))[:3])
+        frames = [line.strip() for line in (stack + "\n" + stdout).splitlines()
+                  if ".cs:line " in line and any(f"/{project}/" in line for project in PROJECTS)]
+        details.extend(list(dict.fromkeys(frames))[:4])
+    diagnostic = "\n".join(dict.fromkeys(details))
+    return diagnostic.replace(f"{checkout.resolve()}/", "").replace(f"{checkout}/", "")[:3500]
+
+
+def verify(checkout, results, methods):
+    env = {**subprocess_env(), "DOTNET_GENERATE_ASPNET_CERTIFICATE": "false"}
+    result = command(["dotnet", "test", SOLUTION, "--nologo", "--logger", "trx", "--results-directory", str(results)],
+                     checkout, env=env, timeout=360)
+    log = (result.stdout + result.stderr).decode(errors="replace")
+    passed, failed = read_test_reports(results)
+    if result.returncode:
+        compile_errors = sorted(set(re.findall(r"(?m)^.*\berror CS\d+:.*$", log)))
+        if compile_errors:
+            diagnostic = "\n".join(compile_errors).replace(f"{checkout.resolve()}/", "")[:3500]
+        elif failed:
+            diagnostic = test_diagnostic(failed, checkout)
+        elif not re.search(r"Assembly\s*Initializ|RedisConnectionException|NpgsqlException", log, re.IGNORECASE):
+            diagnostic = "\n".join(sorted(set(re.findall(r"(?m)^\s*Failed [\w.]+\s*\[[^\]\n]+\]\s*$", log))))[:3500]
+        else:
+            diagnostic = ""
+        details = diagnostic + "\n\n" if diagnostic else ""
+        raise VerificationError(f"dotnet test завершился с кодом {result.returncode}.\n{details}{log[-4500:].strip()}",
+                                diagnostic, stage="compile" if compile_errors else "tests")
     if missing := set(methods) - passed:
         raise VerificationError("В результатах dotnet test не найдены успешные приёмочные тесты: " + ", ".join(sorted(missing)),
                                 "Проверьте тестовые атрибуты и полные имена методов: " + ", ".join(sorted(missing)))
@@ -409,6 +461,7 @@ class Proposal:
     questions: dict
     reply: dict
     paths: set
+    edited: set
 
 
 @dataclass
@@ -440,6 +493,15 @@ class ImplementationRequest:
         )
         projected = implementation_specs(specs)
         self.initial = initial_context(checkout, self.files, projected, client.max_context)
+        if any("readme" in contract["name"].casefold() for item in projected for contract in item["spec"]["contracts"]):
+            readme = path_in(checkout, README)
+            if readme.is_file():
+                self.files = sorted({*self.files, README})
+                self.initial[README] = text_of(readme.read_bytes())
+                self.schema["description"] += (
+                    " README.md доступен для справки о штатной сборке и запуске."
+                    " Проверки приложения используют существующую тестовую фикстуру."
+                )
         self.excerpts = seed_references(checkout, self.files, self.initial)
         self.payload = {"phase": "implement", "specifications": projected, "open_questions": questions,
                         "available_paths": self.files}
@@ -465,13 +527,28 @@ class ImplementationRequest:
             schema = {**schema, "description": schema["description"] + (
                 " repair_in_place означает, что все предыдущие правки уже применены. "
                 "Верни только исправления относительно переданных исходников. "
-                "Сохрани приёмочные тесты и привяжи все сценарии этой спецификации к рабочим методам."
+                "Сохрани ожидаемое поведение и привяжи все сценарии этой спецификации к рабочим тестам."
             )}
         print(f"{self.label}: {stage}, исходников {len(sources)} из {len(self.files)}, "
               f"контекст {len(compact(payload).encode())} байт.", file=sys.stderr)
-        return self.client.ask("generate_code", schema, payload,
-                               lambda answer: check_delivery(answer, self.checkout, self.files, sources, self.expected,
-                                                             self.questions, require_test_changes=require_test_changes))
+
+        def check(answer):
+            return check_delivery(answer, self.checkout, self.files, sources, self.expected, self.questions,
+                                  require_test_changes=require_test_changes)
+
+        try:
+            return self.client.ask("generate_code", schema, payload, check, reconsider_rejected=True)
+        except RejectedResponse as error:
+            correction = {**payload, "validation_error": str(error)[:1000]}
+            rejected = {"rejected_response": error.result}
+            if len(compact([correction, rejected]).encode()) < self.client.max_context * 0.75:
+                correction.update(rejected)
+            guidance = {**schema, "description": schema["description"] + (
+                " Ответ с validation_error не был применён. Исправь нарушение и верни полный ответ на этот запрос."
+                " Для заметок, требуемых спецификацией, допускается Markdown в каталогах проектов."
+            )}
+            print(f"{self.label}: исправление отклонённого ответа. {error}", file=sys.stderr)
+            return self.client.ask("generate_code", guidance, correction, check)
 
     def generate(self):
         context = self.initial
@@ -487,7 +564,7 @@ class ImplementationRequest:
     def proposal(self, reply):
         if reply["status"] in ("blocked", "need_context"):
             raise SkillError(f"{self.label}. {reply['summary']}")
-        return Proposal(self.specs, self.questions, reply, self.paths)
+        return Proposal(self.specs, self.questions, reply, self.paths, {edit["path"] for edit in reply["edits"]})
 
 
 def apply_changes(checkout, changes, patch):
@@ -535,29 +612,21 @@ def prepare_delivery(client, repo, specs, questions, head, prerequisites):
 def repair_proposals(client, checkout, files, proposals, prerequisites, changes, diagnostic):
     diagnostic_paths = diagnostic.replace("\\", "/")
     owner = next((proposal for proposal in reversed(proposals)
-                  if any(edit["path"] in diagnostic_paths for edit in proposal.reply["edits"])), proposals[-1])
-    in_place = len(proposals) > 1
-    if in_place:
-        repair_names = {edit["path"] for edit in owner.reply["edits"]}
-        available = set(files) | changes.keys()
-        extra = {"repair_in_place": True, "coverage": owner.reply["coverage"]}
-    else:
-        repair_names = {name for name, (before, _) in changes.items() if before is not None}
-        undo_changes(checkout, changes)
-        available = set(files)
-        extra = {"previous": {key: owner.reply[key] for key in ("edits", "coverage", "assumptions")}}
-    repair_names.update(name for name in available if name in diagnostic_paths)
+                  if any(name in diagnostic_paths for name in proposal.edited)), proposals[-1])
+    available = set(files) | changes.keys()
+    repair_names = owner.edited | {name for name in available if name in diagnostic_paths}
     needed = {name: text_of(path_in(checkout, name).read_bytes()) for name in sorted(repair_names)}
     request = ImplementationRequest(client, checkout, available, owner.specs, owner.questions, prerequisites)
-    extra.update(context_complete=True, diagnostic=diagnostic)
+    extra = {"repair_in_place": True, "coverage": owner.reply["coverage"],
+             "assumptions": owner.reply["assumptions"], "context_complete": True, "diagnostic": diagnostic}
     budget = min(20500, client.max_context // 4)
     sources = fit_sources(request.initial, max(budget // 3, budget - len(compact(extra).encode())), needed)
-    reply, patch = request.ask(sources, extra, "исправление", require_test_changes=not in_place)
-    if in_place:
-        assumptions = {item["issue"]: item for item in [*owner.reply["assumptions"], *reply["assumptions"]]}
-        reply = {**reply, "assumptions": list(assumptions.values())}
+    reply, patch = request.ask(sources, extra, "исправление", require_test_changes=False)
+    assumptions = {item["issue"]: item for item in [*owner.reply["assumptions"], *reply["assumptions"]]}
+    reply = {**reply, "assumptions": list(assumptions.values())}
     replacement = request.proposal(reply)
     replacement.paths.update(owner.paths)
+    replacement.edited.update(owner.edited)
     apply_changes(checkout, changes, patch)
     return [replacement if proposal is owner else proposal for proposal in proposals]
 
@@ -581,7 +650,8 @@ def deliver(client, documents, repo, specs, open_questions, head, *, prerequisit
         proposals = (prepared if prepared is not None
                      else generate_proposals(client, checkout, files, specs, open_questions, prerequisites, changes))
 
-        for attempt in range(2):
+        repaired = set()
+        for attempt in range(3):
             if changes:
                 repo.check_target(head, sorted(changes))
             coverage = [item for proposal in proposals for item in proposal.reply["coverage"]]
@@ -592,9 +662,11 @@ def deliver(client, documents, repo, specs, open_questions, head, *, prerequisit
                 verify(checkout, temporary / f"results-{attempt}", all_methods)
                 break
             except VerificationError as error:
-                if attempt or not error.diagnostic:
+                diagnostic = error.diagnostic.replace(f"{checkout.resolve()}/", "").replace(f"{checkout}/", "").strip()
+                failure = (error.stage, diagnostic)
+                if attempt == 2 or not diagnostic or failure in repaired:
                     raise
-                diagnostic = error.diagnostic.replace(str(checkout), "").strip()
+                repaired.add(failure)
                 proposals = repair_proposals(client, checkout, files, proposals, prerequisites, changes, diagnostic)
 
         paths = {item["path"] for item in coverage} | changes.keys()
@@ -627,10 +699,10 @@ def deliver(client, documents, repo, specs, open_questions, head, *, prerequisit
         return DeliveryResult(commit, paths, set(methods))
 
 
-def cached_delivery(receipt, head, state, prerequisites):
+def cached_delivery(receipt, repo, head, state, prerequisites):
     value = read_json(receipt)
     if isinstance(value, str):
-        return value if value == head and not prerequisites else None
+        return value if not prerequisites and repo.same_application(value, head) else None
     if (isinstance(value, dict) and value.get("prerequisites") == fingerprint(prerequisites)
             and isinstance(value.get("sources"), dict) and isinstance(value.get("methods"), list)
             and all(state.get(name) == blob for name, blob in value["sources"].items())):
@@ -700,6 +772,7 @@ def run_code(client, documents, source, args):
 
     labels = {"missing": "сначала создайте спецификацию", "stale": "обновите спецификацию"}
     failures = {feature: labels[statuses[feature]] for feature in sorted(selected - available)}
+    limit = None
     if not focus.strip() and available != set(all_features):
         print("Остальные спецификации\n" + "\n".join(f"{feature} — {labels[statuses[feature]]}"
                                                      for feature in sorted(set(all_features) - available)))
@@ -725,7 +798,7 @@ def run_code(client, documents, source, args):
                     delivery = [specs[feature] for feature in group]
                     open_questions = {key: text for feature in group for key, text in questions[feature].items()}
                     receipt = client.cache / "receipts" / f"code-{fingerprint([delivery, open_questions, generator])}.json"
-                    cached = None if client.refresh else cached_delivery(receipt, head, state, prerequisites)
+                    cached = None if client.refresh else cached_delivery(receipt, repo, head, state, prerequisites)
                     if cached is not None:
                         completed[receipt] = cached
                         print(f"{', '.join(group)}: результат из кэша.")
@@ -748,8 +821,12 @@ def run_code(client, documents, source, args):
                     except (SkillError, OSError) as error:
                         if repo.head() != head:
                             raise SkillError("HEAD изменился во время генерации. Запустите скилл снова.") from error
+                        reason = str(error)
+                        if isinstance(error, CodexUsageLimit):
+                            limit = reason
+                            reason = "лимит Codex"
                         for feature in group:
-                            failures[feature] = str(error)
+                            failures[feature] = reason
                         continue
                     if result.head != head:
                         head = result.head
@@ -773,4 +850,5 @@ def run_code(client, documents, source, args):
         if repo.head() != head:
             raise SkillError("HEAD изменился во время генерации. Запустите скилл снова.")
     if failures:
-        raise SkillError("\n".join(f"{feature}: {message}" for feature, message in failures.items()))
+        reasons = "\n".join(f"{feature}: {message}" for feature, message in failures.items())
+        raise SkillError(f"{limit}\n{reasons}" if limit else reasons)
