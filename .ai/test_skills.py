@@ -623,7 +623,7 @@ class SkillsTest(unittest.TestCase):
         real_command = code_generation.command
 
         def command(args, directory, **options):
-            if args[0] != "dotnet":
+            if Path(args[0]).name != "dotnet":
                 return real_command(args, directory, **options)
             target = Path(args[-1])
             target.mkdir()
@@ -853,6 +853,36 @@ class SkillsTest(unittest.TestCase):
         self.assertIn(choice, repo.git("log", "-1", "--format=%B").decode())
         self.assertEqual({file: file.read_bytes() for file in (self.root / "docs").rglob("*.json")}, docs_before)
 
+    def test_blocked_cycle_member_is_retried_after_peer_edits(self):
+        repo = self.init_repo()
+        head = repo.head()
+        self.write_graph_specs({"booking": ["schedule"], "schedule": ["booking"]}, padding=6000)
+        self.client.max_context = 21000
+        calls = []
+
+        def model(body, *, report_usage=None):
+            data = json.loads(json.loads(body)["input"][1]["content"])
+            specification, = data["specifications"]
+            feature = specification["feature"]
+            calls.append(feature)
+            if feature == "booking" and "WebApi/schedule.cs" not in data["available_paths"]:
+                return {"status": "blocked", "summary": "Booking needs the schedule implementation", "read": [],
+                        "edits": [], "coverage": [], "assumptions": []}
+            return self.graph_proposal(feature, data)
+
+        def verify_group(checkout, results, methods):
+            self.assertTrue((checkout / "WebApi/booking.cs").is_file())
+            self.assertTrue((checkout / "WebApi/schedule.cs").is_file())
+            self.assertCountEqual(methods, ["WebApi.Tests.booking.Works", "WebApi.Tests.schedule.Works"])
+
+        with patch.object(Responses, "request", side_effect=model), \
+                patch.object(code_generation, "verify", side_effect=verify_group) as tests, \
+                patch.object(code_generation.shutil, "which", return_value="/fake/dotnet"), redirect_stdout(io.StringIO()):
+            run_code(self.client, self.docs(), ("inline", ""), self.args)
+        self.assertEqual(calls, ["booking", "schedule", "booking"])
+        tests.assert_called_once()
+        self.assertEqual(repo.git("rev-list", "--count", f"{head}..HEAD").strip(), b"1")
+
     def test_draft_without_scenarios_can_add_tests_for_confirmed_behavior(self):
         result = {"status": "implement", "summary": "Add load report", "read": [], "assumptions": [],
                   "edits": [{"op": "create", "path": "WebApi.Tests/LoadTests.cs", "before": "", "after": "void Reads() {}\n"}],
@@ -908,6 +938,43 @@ class SkillsTest(unittest.TestCase):
         self.assertEqual(proposal.reply["status"], "implement")
         self.assertNotIn("docs/knowledge.md", changes)
 
+    def test_global_schema_prohibition_rejects_migration_before_tests(self):
+        repo = self.init_repo()
+        paths = self.write_graph_specs({"booking": []})
+        original = read_knowledge(self.docs())
+        knowledge = apply_ingest({"additions": [
+            addition("При реализации функциональности нельзя изменять схему БД.", feature="global", category="global"),
+        ]}, original, "inline", "schema", 1, 1, "text")
+        write_knowledge(self.docs(), original, knowledge)
+        specification = json.loads(paths["booking"].read_bytes())
+        context, _ = spec_context(knowledge, "booking", ["booking"])
+        specification["knowledge_hash"] = knowledge_hash(context)
+        atomic_write(paths["booking"], json_bytes(specification))
+        migration = "DataAccessLayer/Migrations/AddBookings.cs"
+
+        def model(body, *, report_usage=None):
+            data = json.loads(json.loads(body)["input"][1]["content"])
+            result = self.graph_proposal("booking", data)
+            if "validation_error" in data:
+                self.assertIn(migration, data["validation_error"])
+                self.assertIn("на существующей схеме", data["validation_error"])
+            else:
+                result["edits"].append({"path": migration, "op": "create", "before": "", "after": "class AddBookings {}"})
+            return result
+
+        def verify_snapshot(checkout, results, methods):
+            self.assertFalse((checkout / migration).exists())
+            self.assertTrue((checkout / "WebApi/booking.cs").is_file())
+
+        with patch.object(Responses, "request", side_effect=model) as api, \
+                patch.object(code_generation, "verify", side_effect=verify_snapshot) as tests, \
+                patch.object(code_generation.shutil, "which", return_value="/fake/dotnet"), redirect_stdout(io.StringIO()):
+            run_code(self.client, self.docs(), ("inline", ""), self.args)
+        self.assertEqual(api.call_count, 2)
+        tests.assert_called_once()
+        self.assertIn(b"WebApi/booking.cs", repo.git("show", "--format=", "--name-only", "HEAD"))
+        self.assertFalse((self.root / migration).exists())
+
     def test_build_contract_gets_readme_as_reference(self):
         paths = self.write_graph_specs({"test-infrastructure": []})
         item = json.loads(paths["test-infrastructure"].read_bytes())
@@ -917,6 +984,113 @@ class SkillsTest(unittest.TestCase):
         self.assertEqual(request.initial["README.md"], "dotnet run --project WebApi\n")
         self.assertIn("README.md", request.files)
         self.assertFalse(code_generation.project_file("README.md"))
+
+    def test_oversized_followup_preserves_scenarios_and_prioritizes_requested_full_file(self):
+        paths = self.write_graph_specs({"booking": []})
+        spec = json.loads(paths["booking"].read_bytes())
+        service = "WebApi/BookingService.cs"
+        tests = "WebApi.Tests/BookingTests.cs"
+        padding = "    // " + "x" * 88 + "\n"
+        atomic_write(self.root / service, ("public class BookingService {\n" + padding * 95 + "}\n").encode())
+        atomic_write(self.root / tests, ("public class BookingTests {\n    public void Works() {}\n" + padding * 95 + "}\n").encode())
+        self.client.max_context = 20000
+        request = code_generation.ImplementationRequest(self.client, self.root, [service, tests], [spec], {}, [])
+        seen = []
+
+        def model(body, *, report_usage=None):
+            self.assertLessEqual(len(body), self.client.max_context)
+            context = json.loads(json.loads(body)["input"][1]["content"])
+            seen.append(context)
+            self.assertEqual(context["specifications"][0]["spec"]["scenarios"][0]["id"], "works")
+            reply = {"status": "need_context", "summary": "Need the exact sources", "read": [service, tests],
+                     "edits": [], "coverage": [], "assumptions": []}
+            if len(seen) == 1:
+                return reply
+            if len(seen) == 2:
+                self.assertIn(service, context["files"])
+                self.assertNotIn(tests, context["files"])
+                self.assertTrue(any("Works" in line for line in context["reference_excerpts"][tests]))
+                return {**reply, "read": [tests]}
+            self.assertIn(tests, context["files"])
+            return {**reply, "status": "implement", "summary": "Update the acceptance test", "read": [],
+                    "edits": [{"op": "replace", "path": tests, "before": "public void Works() {}",
+                               "after": "public void Works() { Assert.IsTrue(true); }"}],
+                    "coverage": [{"case": "booking/works", "path": tests, "method": "BookingTests.Works"}]}
+
+        with patch.object(Responses, "request", side_effect=model):
+            _, changes = request.generate()
+        self.assertEqual(len(seen), 3)
+        self.assertIn(b"Assert.IsTrue(true);", changes[tests][1])
+
+    def test_mixed_followup_keeps_previous_application_source_over_large_tests(self):
+        paths = self.write_graph_specs({"booking": []})
+        spec = json.loads(paths["booking"].read_bytes())
+        app = "WebApi/BookingService.cs"
+        support = "DataAccessLayer/BookingRepository.cs"
+        tests = "WebApi.Tests/BookingTests.cs"
+        self.client.max_context = 20000
+        sources = {app: "public class BookingService {}\n" + "// application\n" * 500,
+                   support: "public class BookingRepository {}\n",
+                   tests: "public class BookingTests {}\n" + "// test case\n" * 700}
+        for name, body in sources.items():
+            atomic_write(self.root / name, body.encode())
+        request = code_generation.ImplementationRequest(self.client, self.root, sources, [spec], {}, [])
+        for repair in (False, True):
+            with self.subTest(repair=repair):
+                payload = {**request.payload, "context_complete": True, "files": sources, "repair_in_place": repair}
+                _, fitted = request.fit_request(request.schema, payload, {support, tests})
+                self.assertIn(app, fitted["files"])
+                self.assertIn(support, fitted["files"])
+                self.assertIn(tests, fitted["reference_excerpts"])
+
+    def test_generation_restores_requested_application_source_after_compaction(self):
+        specification = json.loads(self.write_graph_specs({"booking": []})["booking"].read_bytes())
+        previous = "WebApi/BookingService.cs"
+        latest = "DataAccessLayer/BookingRepository.cs"
+        for name in (previous, latest):
+            atomic_write(self.root / name, ("public class Booking {}\n" + "// booking source\n" * 550).encode())
+        self.client.max_context = 22000
+        request = code_generation.ImplementationRequest(self.client, self.root, [previous, latest], [specification], {}, [])
+        seen = []
+
+        def model(body, *, report_usage=None):
+            self.assertLessEqual(len(body), self.client.max_context)
+            context = json.loads(json.loads(body)["input"][1]["content"])
+            seen.append(context)
+            reply = {"status": "need_context", "summary": "Need exact source", "read": [], "edits": [], "coverage": [],
+                     "assumptions": []}
+            if len(seen) == 1:
+                return {**reply, "read": [previous]}
+            if len(seen) == 2:
+                self.assertIn(previous, context["files"])
+                return {**reply, "read": [latest]}
+            if len(seen) == 3:
+                self.assertIn(latest, context["files"])
+                self.assertNotIn(previous, context["files"])
+                return {**reply, "status": "blocked", "summary": "Need the omitted service"}
+            self.assertEqual(context["restored_paths"], [previous])
+            self.assertIn(previous, context["files"])
+            return self.graph_proposal("booking", context)
+
+        with patch.object(Responses, "request", side_effect=model):
+            _, changes = request.generate()
+        self.assertEqual(len(seen), 4)
+        self.assertIn("WebApi.Tests/booking.cs", changes)
+
+    def test_repair_keeps_failing_tests_when_loading_a_large_reference(self):
+        specification = json.loads(self.write_graph_specs({"booking": []})["booking"].read_bytes())
+        failing = {"WebApi.Tests/LoginTests.cs", "WebApi.Tests/CancellationTests.cs"}
+        helper = "WebApi.Tests/WaitlistTests.cs"
+        self.client.max_context = 24000
+        sources = {name: "public class Tests {}\n" + "// failed fixture\n" * 300 for name in failing}
+        sources[helper] = "public class WaitlistTests {}\n" + "// requested fixture\n" * 570
+        for name, body in sources.items():
+            atomic_write(self.root / name, body.encode())
+        request = code_generation.ImplementationRequest(self.client, self.root, sources, [specification], {}, [])
+        payload = {**request.payload, "files": sources, "repair_in_place": True, "context_complete": True}
+        _, fitted = request.fit_request(request.schema, payload, {helper}, pinned=failing)
+        self.assertTrue(failing <= fitted["files"].keys())
+        self.assertIn(helper, fitted["reference_excerpts"])
 
     def test_legacy_receipt_survives_skill_commit_only(self):
         repo = self.init_repo()
@@ -994,7 +1168,7 @@ class SkillsTest(unittest.TestCase):
                 self.assertIn("diagnostic", request)
                 self.assertTrue(request["repair_in_place"])
                 self.assertNotIn(seeder, request["files"])
-                before = "class AnalyticsController { }" if len(calls) == 3 else "class AnalyticsController {  }"
+                before = f"class AnalyticsController {{{' ' * (len(calls) - 2)}}}"
                 self.assertEqual(request["files"][controller], before + "\n")
                 return {**base, "edits": [
                     {"op": "replace", "path": controller, "before": before, "after": f"class AnalyticsController {{{' ' * (len(calls) - 1)}}}"}],
@@ -1007,12 +1181,122 @@ class SkillsTest(unittest.TestCase):
 
         repo = Repository(self.root)
         compile_failure = VerificationError("Compilation failed", f"{controller}(1,1): error CS1002: ; expected", stage="compile")
-        test_failure = VerificationError("Tests failed", "Expected: <200>. Actual: <500>.")
+        test_failure = VerificationError("Tests failed", "Expected: <200>. Actual: <500>.", failure_count=3)
+        later_compile_failures = [
+            VerificationError("Compilation failed", f"{controller}(1,{column}): error CS1002: ; expected", stage="compile")
+            for column in (2, 3)
+        ]
+        later_test_failures = [
+            VerificationError("Tests failed", f"Expected: <200>. Actual: <{status}>.", failure_count=count)
+            for status, count in ((401, 2), (415, 1))
+        ]
         with patch.object(repo, "snapshot", side_effect=snapshot), patch.object(repo, "check_target"), \
                 patch.object(repo, "commit", return_value="new-head"), patch.object(Responses, "request", side_effect=model), \
-                patch.object(code_generation, "verify", side_effect=[compile_failure, test_failure, None]), redirect_stdout(io.StringIO()):
+                patch.object(code_generation, "verify", side_effect=[compile_failure, test_failure, *later_compile_failures,
+                                                                     *later_test_failures, None]), \
+                redirect_stdout(io.StringIO()):
             self.assertEqual(code_generation.deliver(self.client, self.docs(), repo, [spec], {}, "head").head, "new-head")
-        self.assertEqual(len(calls), 4)
+        self.assertEqual(len(calls), 8)
+
+    def test_compiler_references_identifies_declaration_of_inaccessible_extension(self):
+        definition = "DataAccessLayer/Repositories/BookingQueries.cs"
+        caller = "WebApi.Tests/BookingTests.cs"
+        atomic_write(self.root / definition,
+                     b"class BookingQueries {\n    internal static IQueryable<Booking> OnlyBookings(this IQueryable<Booking> values)\n"
+                     b"        => values;\n}\n")
+        atomic_write(self.root / caller, b"var bookings = db.Bookings.OnlyBookings();\n")
+        diagnostic = "WebApi.Tests/BookingTests.cs(1,1): error CS1061: 'DbSet' does not contain a definition for 'OnlyBookings'."
+        self.assertEqual(code_generation.compiler_references(self.root, {caller, definition}, diagnostic), [definition])
+
+    def test_test_repair_includes_failure_lines_and_can_request_more_context(self):
+        controller = "WebApi/Controllers/BookingController.cs"
+        test = "WebApi.Tests/BookingTests.cs"
+        other_test = "WebApi.Tests/ScheduleTests.cs"
+        seeder = "DataAccessLayer/Seeding/DatabaseSeeder.cs"
+        snapshot = "DataAccessLayer/Migrations/ClubDbContextModelSnapshot.cs"
+        padding = "    // " + "x" * 88 + "\n"
+        sources = {
+            controller: "public class BookingController {\n" + padding * 65 + "}\n",
+            test: "public class BookingTests {\n" + padding * 68 + "    public void Works() {}\n    public void Passes() {}\n}\n",
+            other_test: "public class ScheduleTests {\n" + padding * 35 + '    var booked = response.GetProperty("bookedSeats");\n}\n',
+            seeder: "public class DatabaseSeeder {}\n",
+            snapshot: "public class ClubDbContextModelSnapshot {}\n",
+        }
+        for name, body in sources.items():
+            atomic_write(self.root / name, body.encode())
+        spec = {"feature": "booking", "spec": {"contracts": [{"name": "GET /bookings"}],
+                "rules": [], "scenarios": [{"id": "works"}, {"id": "passes"}], "gaps": [], "decisions": []}}
+        coverage = [{"case": "booking/works", "path": test, "method": "BookingTests.Works"},
+                    {"case": "booking/passes", "path": test, "method": "BookingTests.Passes"}]
+        proposal = code_generation.Proposal([spec], {}, {"coverage": coverage, "assumptions": []},
+                                            set(), {controller, test})
+        diagnostic = f"at BookingTests.Works in {test}:line 70\nat Failure in {other_test}:line 37"
+        self.client.max_context = 20500
+        changes = {}
+        seen = []
+
+        def model(body, *, report_usage=None):
+            self.assertLessEqual(len(body), self.client.max_context)
+            context = json.loads(json.loads(body)["input"][1]["content"])
+            seen.append(context)
+            self.assertEqual(context["specifications"][0]["spec"]["scenarios"], [{"id": "works"}])
+            self.assertEqual(context["coverage"], coverage)
+            self.assertIn(controller, context["files"])
+            self.assertNotIn(other_test, context["files"])
+            self.assertIn('37: var booked = response.GetProperty("bookedSeats");',
+                          context["reference_excerpts"][other_test])
+            result = {"summary": "Fix the controller", "assumptions": []}
+            if len(seen) == 1:
+                return {**result, "status": "need_context", "read": [seeder], "edits": [], "coverage": []}
+            self.assertEqual(context["files"][seeder], sources[seeder])
+            self.assertEqual(context["context_complete"], len(seen) == 3)
+            if len(seen) == 2:
+                return {**result, "status": "need_context", "read": [snapshot], "edits": [], "coverage": []}
+            self.assertEqual(context["files"][snapshot], sources[snapshot])
+            return {**result, "status": "implement", "read": [], "coverage": coverage,
+                    "edits": [{"op": "replace", "path": controller, "before": "class BookingController",
+                               "after": "sealed class BookingController"}]}
+
+        with patch.object(Responses, "request", side_effect=model):
+            code_generation.repair_proposals(self.client, self.root, sources, [proposal], [], changes,
+                                             diagnostic, stage="tests")
+        self.assertEqual(len(seen), 3)
+        self.assertIn(b"sealed class BookingController", changes[controller][1])
+
+    def test_repair_can_focus_on_one_large_test_file(self):
+        main_test = "WebApi.Tests/BookingTests.cs"
+        other_test = "WebApi.Tests/ScheduleTests.cs"
+        sources = {
+            main_test: "public void Works() {}\n" + "// booking fixture\n" * 455,
+            other_test: "public void Validates() {}\n" + "// schedule fixture\n" * 455,
+        }
+        for name, body in sources.items():
+            atomic_write(self.root / name, body.encode())
+        spec = {"feature": "booking", "spec": {"contracts": [], "rules": [], "scenarios": [{"id": "works"}],
+                "gaps": [], "decisions": []}}
+        coverage = [{"case": "booking/works", "path": main_test, "method": "BookingTests.Works"}]
+        proposal = code_generation.Proposal([spec], {}, {"coverage": coverage, "assumptions": []},
+                                            set(), {main_test})
+        diagnostic = (f"BookingTests.Works: {main_test}:line 1 Failure\n{main_test}:line 15\n"
+                      f"ScheduleTests.Validates: {other_test}:line 1 Other failure")
+        self.client.max_context = 23000
+        changes = {}
+
+        def model(body, *, report_usage=None):
+            context = json.loads(json.loads(body)["input"][1]["content"])
+            self.assertLessEqual(len(body), self.client.max_context)
+            self.assertEqual(context["repair_test_path"], main_test)
+            self.assertEqual(context["files"][main_test], sources[main_test])
+            self.assertNotIn(other_test, context["diagnostic"])
+            return {"status": "implement", "summary": "Fix booking test", "assumptions": [], "read": [],
+                    "coverage": coverage, "edits": [{"op": "replace", "path": main_test, "before": "Works() {}",
+                                                     "after": "Works() { Assert.IsTrue(true); }"}]}
+
+        with patch.object(Responses, "request", side_effect=model) as ask:
+            code_generation.repair_proposals(self.client, self.root, sources, [proposal], [], changes,
+                                             diagnostic, stage="tests")
+        ask.assert_called_once()
+        self.assertIn(b"Assert.IsTrue(true);", changes[main_test][1])
 
     @unittest.skipIf(os.name == "nt", "POSIX Git hook")
     def test_failed_commit_restores_generated_files_and_index(self):
@@ -1033,9 +1317,12 @@ class SkillsTest(unittest.TestCase):
         self.assertEqual(repo.git("diff", "--cached", "--name-only").strip(), b"README.md")
 
     def test_dotnet_exit_zero_without_expected_test_is_a_failure(self):
-        with patch.object(code_generation, "command", return_value=subprocess.CompletedProcess([], 0, b"", b"")):
+        dotnet = str(self.root / "Local SDK" / "dotnet")
+        with patch.object(code_generation.shutil, "which", return_value=dotnet), \
+                patch.object(code_generation, "command", return_value=subprocess.CompletedProcess([], 0, b"", b"")) as run:
             with self.assertRaisesRegex(VerificationError, "Tests.Booking.Reserve"):
                 verify(self.root, self.root / "reports", ["Tests.Booking.Reserve"])
+        self.assertEqual(run.call_args.args[0][0], dotnet)
 
     def test_failed_trx_exposes_assertion_and_database_error_to_repair(self):
         reports = self.root / "reports"
@@ -1048,13 +1335,37 @@ class SkillsTest(unittest.TestCase):
             '</ErrorInfo><StdOut> ---&gt; Npgsql.PostgresException: 40001: could not serialize access'
             '</StdOut></Output></UnitTestResult></TestRun>', encoding="utf-8")
         output = subprocess.CompletedProcess([], 1, b"  Failed Reserve [911 ms]", b"")
-        with patch.object(code_generation, "command", return_value=output):
+        with patch.object(code_generation.shutil, "which", return_value="/fake/dotnet"), \
+                patch.object(code_generation, "command", return_value=output):
             with self.assertRaises(VerificationError) as failure:
                 verify(self.root, reports, ["WebApi.Tests.MembershipTests.Reserve"])
         self.assertIn("Expected: Conflict. Actual: InternalServerError.", failure.exception.diagnostic)
         self.assertIn("40001: could not serialize access", failure.exception.diagnostic)
         self.assertIn("WebApi.Tests/MembershipTests.cs:line 82", failure.exception.diagnostic)
         self.assertNotIn(str(self.root), failure.exception.diagnostic)
+
+    def test_diagnostic_keeps_late_failures_when_a_test_has_many_data_rows(self):
+        reports = self.root / "reports"
+        reports.mkdir()
+        data_rows = "".join(
+            f'<UnitTestResult testId="rows" outcome="Failed"><Output><ErrorInfo>'
+            f'<Message>Different row {i}. {"details " * 100}</Message>'
+            f'<StackTrace>at Tests.Booking.Reject in {self.root}/WebApi.Tests/Booking.cs:line 82</StackTrace>'
+            '</ErrorInfo></Output></UnitTestResult>'
+            for i in range(12)
+        )
+        (reports / "failure.trx").write_text(
+            '<TestRun><UnitTest id="rows"><TestMethod className="Tests.Booking" name="Reject"/></UnitTest>'
+            '<UnitTest id="end"><TestMethod className="Tests.Waitlist" name="RequiresBody"/></UnitTest>'
+            + data_rows +
+            '<UnitTestResult testId="end" outcome="Failed"><Output><ErrorInfo><Message>Expected 400. Actual 415.</Message>'
+            f'<StackTrace>at Tests.Waitlist.RequiresBody in {self.root}/WebApi.Tests/Waitlist.cs:line 165</StackTrace>'
+            '</ErrorInfo></Output></UnitTestResult></TestRun>', encoding="utf-8")
+        _, failed = code_generation.read_test_reports(reports)
+        diagnostic = code_generation.test_diagnostic(failed, self.root)
+        self.assertEqual(diagnostic.count("Tests.Booking.Reject:"), 1)
+        self.assertIn("Tests.Waitlist.RequiresBody: WebApi.Tests/Waitlist.cs:line 165 Expected 400. Actual 415.", diagnostic)
+        self.assertEqual(diagnostic, code_generation.test_diagnostic(reversed(failed), self.root))
 
 
 if __name__ == "__main__":

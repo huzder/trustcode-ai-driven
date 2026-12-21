@@ -467,16 +467,18 @@ class Responses:
         self.log_exchange(backend, request_path, response_path, usage=usage)
         return checked
 
-    def ask(self, skill, schema, context, check, *, max_output=None, effort=None, cached_schema=None, reconsider_rejected=False):
-        prompt = self.prompt(skill)
-        payload = {
+    def build_payload(self, skill, schema, context, *, max_output=None, effort=None):
+        return {
             "model": MODEL,
             "store": False,
-            "input": [{"role": "developer", "content": prompt}, {"role": "user", "content": compact(context)}],
+            "input": [{"role": "developer", "content": self.prompt(skill)}, {"role": "user", "content": compact(context)}],
             "reasoning": {"effort": effort or self.effort},
             "max_output_tokens": min(max_output or self.max_output, self.max_output),
             "text": {"format": {"type": "json_schema", "name": skill, "schema": schema, "strict": True}},
         }
+
+    def ask(self, skill, schema, context, check, *, max_output=None, effort=None, cached_schema=None, reconsider_rejected=False):
+        payload = self.build_payload(skill, schema, context, max_output=max_output, effort=effort)
         body = compact(payload).encode()
         if len(body) > self.max_context:
             raise SkillError(f"Контекст {len(body)} байт превышает лимит {self.max_context}. "
