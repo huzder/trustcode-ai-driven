@@ -1,3 +1,4 @@
+using System.Data;
 using System.Text;
 using Common.Caching;
 using DataAccessLayer;
@@ -38,6 +39,7 @@ builder.Services.AddSingleton<ICacheService>(provider =>
     new RedisCacheService(provider.GetRequiredService<IConnectionMultiplexer>(), TimeSpan.FromMinutes(5)));
 
 builder.Services.AddSingleton<IPasswordHasher<User>, PasswordHasher<User>>();
+builder.Services.AddSingleton(TimeProvider.System);
 
 var jwtOptions = builder.Configuration.GetSection("Jwt").Get<JwtOptions>()!;
 
@@ -83,7 +85,12 @@ using (var scope = app.Services.CreateScope())
     var dbContext = scope.ServiceProvider.GetRequiredService<ClubDbContext>();
 
     await dbContext.Database.MigrateAsync();
-    await DatabaseSeeder.SeedAsync(dbContext);
+
+    // решение: ошибка прерывает запуск, а отдельная транзакция не оставляет частичного заполнения.
+    // решение: сериализуемая изоляция защищает проверку пустой базы при параллельном старте.
+    await using var seedTransaction = await dbContext.Database.BeginTransactionAsync(IsolationLevel.Serializable);
+    await DatabaseSeeder.SeedAsync(dbContext, scope.ServiceProvider.GetRequiredService<TimeProvider>(), CancellationToken.None);
+    await seedTransaction.CommitAsync();
 }
 
 app.Run();

@@ -28,15 +28,19 @@ public static class DatabaseSeeder
 
     private static readonly int[] Durations = [45, 60, 90];
 
-    public static async Task SeedAsync(ClubDbContext dbContext, CancellationToken ct = default)
+    public static Task SeedAsync(ClubDbContext dbContext, CancellationToken ct = default) =>
+        SeedAsync(dbContext, TimeProvider.System, ct);
+
+    public static async Task SeedAsync(ClubDbContext dbContext, TimeProvider timeProvider, CancellationToken ct)
     {
+        // решение: наличие пользователей по-прежнему означает, что базу не нужно заполнять; правки данных сохраняются.
         if (await dbContext.Users.AnyAsync(ct))
         {
             return;
         }
 
         var random = new Random(20260101);
-        var now = TruncateToMinute(DateTime.UtcNow);
+        var now = TruncateToMinute(timeProvider.GetUtcNow().UtcDateTime);
         var today = DateOnly.FromDateTime(now);
         var passwordHash = new PasswordHasher<User>().HashPassword(new User(), DefaultPassword);
 
