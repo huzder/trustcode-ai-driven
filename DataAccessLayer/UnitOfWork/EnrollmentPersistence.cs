@@ -2,10 +2,11 @@ using System.Data;
 using DataAccessLayer.Entities;
 using DataAccessLayer.Repositories;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 
 namespace DataAccessLayer.UnitOfWork;
 
-public static class EnrollmentPersistence
+public static partial class EnrollmentPersistence
 {
     public static async Task<Enrollment?> TryCreateEnrollmentAsync(
         this IUnitOfWork unitOfWork,
@@ -23,10 +24,7 @@ public static class EnrollmentPersistence
             ? await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct)
             : null;
 
-        // решение: Записываем ту же вместимость, чтобы сериализовать брони занятия;
-        // решение: транзакция с устаревшим снимком не сможет пройти проверку по старой сумме мест.
-        var hasClass = await db.Database.ExecuteSqlInterpolatedAsync(
-            $"UPDATE classes SET capacity = capacity WHERE id = {classId}", ct) != 0;
+        var hasClass = await unitOfWork.Class.LockForBookingAsync(classId, ct);
 
         var pass = await unitOfWork.Pass.FindForEnrollmentAsync(passId, userId, seats, ct);
         if (pass is null || pass.UserId != userId || pass.RemainingVisits < seats)
@@ -40,9 +38,7 @@ public static class EnrollmentPersistence
                 .Where(x => x.Id == classId)
                 .Select(x => x.Capacity)
                 .SingleAsync(ct);
-            var occupied = await db.Set<Enrollment>()
-                .Where(x => x.ClassId == classId && x.Status == "active")
-                .SumAsync(x => (long)x.Seats, ct);
+            var occupied = await unitOfWork.Enrollment.CountOccupiedSeatsAsync(classId, ct);
 
             if (occupied + seats > capacity)
             {
@@ -50,6 +46,19 @@ public static class EnrollmentPersistence
             }
         }
 
+        return await SaveNewEnrollmentAsync(unitOfWork, pass, classId, userId, seats, createdAt, transaction, ct);
+    }
+
+    private static async Task<Enrollment> SaveNewEnrollmentAsync(
+        IUnitOfWork unitOfWork,
+        Pass pass,
+        long classId,
+        long userId,
+        int seats,
+        DateTime createdAt,
+        IDbContextTransaction? transaction,
+        CancellationToken ct)
+    {
         var enrollment = new Enrollment
         {
             ClassId = classId,
