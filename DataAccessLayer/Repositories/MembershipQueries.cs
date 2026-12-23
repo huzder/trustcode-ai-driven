@@ -14,6 +14,9 @@ public sealed record EnrollmentCardRoom(long Id, string Name);
 
 public sealed record EnrollmentCardPass(int RemainingVisits, DateOnly ValidUntil);
 
+public sealed record EnrollmentCardVersion(string Status, int Seats, bool IsClassCancelled,
+    int RemainingVisits, DateOnly ValidUntil);
+
 public static class MembershipQueries
 {
     public static Task<EnrollmentCard?> GetEnrollmentCardAsync(
@@ -21,7 +24,8 @@ public static class MembershipQueries
     {
         var cards =
             from enrollment in unitOfWork.Enrollment.Query().AsNoTracking()
-            where enrollment.Id == id && enrollment.UserId == userId
+            where enrollment.Id == id && enrollment.UserId == userId &&
+                (enrollment.Status == "active" || enrollment.Status == "cancelled")
             join scheduled in unitOfWork.Class.Query().IgnoreQueryFilters() on enrollment.ClassId equals scheduled.Id
             join pass in unitOfWork.Pass.Query() on enrollment.UserId equals pass.UserId
             select new EnrollmentCard(enrollment.Id, enrollment.Status, enrollment.Seats, enrollment.CreatedAt,
@@ -31,6 +35,21 @@ public static class MembershipQueries
                 new EnrollmentCardPass(pass.RemainingVisits, pass.ValidUntil));
 
         return cards.SingleOrDefaultAsync(ct);
+    }
+
+    public static Task<EnrollmentCardVersion?> GetEnrollmentCardVersionAsync(
+        this IUnitOfWork unitOfWork, long id, long userId, CancellationToken ct = default)
+    {
+        var versions =
+            from enrollment in unitOfWork.Enrollment.Query().AsNoTracking()
+            where enrollment.Id == id && enrollment.UserId == userId &&
+                (enrollment.Status == "active" || enrollment.Status == "cancelled")
+            join scheduled in unitOfWork.Class.Query().IgnoreQueryFilters() on enrollment.ClassId equals scheduled.Id
+            join pass in unitOfWork.Pass.Query() on enrollment.UserId equals pass.UserId
+            select new EnrollmentCardVersion(enrollment.Status, enrollment.Seats, scheduled.IsCancelled,
+                pass.RemainingVisits, pass.ValidUntil);
+
+        return versions.SingleOrDefaultAsync(ct);
     }
 
     internal static async Task<bool> LockForBookingAsync(

@@ -15,7 +15,7 @@ namespace WebApi.Tests;
 
 [TestClass]
 [DoNotParallelize]
-public sealed class MembershipTests
+public sealed partial class MembershipTests
 {
     private const string Daytime = "2026-09-22T10:00:00Z";
     private const string Midnight = "2026-09-23T00:00:00Z";
@@ -306,13 +306,15 @@ public sealed class MembershipTests
         public ApiApplicationFactory Factory { get; }
         public HttpClient Client { get; }
         public User OtherUser { get; }
+        public long UserId => _userId;
         public Room Room { get; }
         public long[] ClassIds { get; }
 
         public static async Task<Fixture> CreateAsync(string time, int visits, int capacity = 4,
-            DateOnly? validUntil = null, bool cancelSecondClass = false, bool synchronizeWrites = false)
+            DateOnly? validUntil = null, bool cancelSecondClass = false, bool synchronizeWrites = false,
+            Action<IServiceCollection>? configureServices = null, DateTime? classStartsAt = null)
         {
-            var factory = new MembershipFactory(EnrollmentRequestTime.Parse(time), synchronizeWrites);
+            var factory = new MembershipFactory(EnrollmentRequestTime.Parse(time), synchronizeWrites, configureServices);
             try
             {
                 using var scope = factory.Services.CreateScope();
@@ -326,7 +328,7 @@ public sealed class MembershipTests
                 };
                 var classes = Enumerable.Range(0, 3).Select(i => new Class
                 {
-                    RoomId = room.Id, Title = $"Membership class {i}", Capacity = capacity, StartsAt = StartsAt,
+                    RoomId = room.Id, Title = $"Membership class {i}", Capacity = capacity, StartsAt = classStartsAt ?? StartsAt,
                     DurationMinutes = 60, IsCancelled = i == 1 && cancelSecondClass
                 }).ToArray();
                 db.Users.Add(user);
@@ -377,7 +379,7 @@ public sealed class MembershipTests
         }
 
         public Task<HttpResponseMessage> ChangeAsync(long id, int seats) =>
-            Client.PatchAsJsonAsync($"/enrollments/{id}/seats", new { seats });
+            Client.PostAsJsonAsync($"/enrollments/{id}/seats", new { seats });
 
         public async Task<JsonElement> CardAsync(long id)
         {
@@ -418,7 +420,8 @@ public sealed class MembershipTests
         }
     }
 
-    private sealed class MembershipFactory(DateTimeOffset now, bool synchronizeWrites) : ApiApplicationFactory
+    private sealed class MembershipFactory(DateTimeOffset now, bool synchronizeWrites,
+        Action<IServiceCollection>? configureServices) : ApiApplicationFactory
     {
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
@@ -426,8 +429,12 @@ public sealed class MembershipTests
             builder.ConfigureTestServices(services =>
             {
                 services.AddSingleton<TimeProvider>(new FixedTime(now));
-                services.AddSingleton(new MembershipWriteGate(synchronizeWrites));
-                services.AddControllers().AddApplicationPart(typeof(MembershipWriteTestController).Assembly);
+                if (synchronizeWrites)
+                {
+                    services.Configure<Microsoft.AspNetCore.Mvc.MvcOptions>(options =>
+                        options.Filters.Add(new MembershipWriteGateFilter(new MembershipWriteGate(true))));
+                }
+                configureServices?.Invoke(services);
             });
         }
     }

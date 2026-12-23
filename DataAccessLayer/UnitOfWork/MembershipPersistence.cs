@@ -84,11 +84,12 @@ public static partial class EnrollmentPersistence
         }
 
         await db.Entry(enrollment).ReloadAsync(ct);
-        if (db.Entry(enrollment).State == EntityState.Detached)
+        if (db.Entry(enrollment).State == EntityState.Detached || enrollment.Status is not ("active" or "cancelled"))
         {
             return EnrollmentWriteResult.Rejected("enrollment-not-found");
         }
 
+        // решение: Для уже отменённой брони сохраняем приоритет её собственного состояния.
         if (enrollment.Status == "cancelled")
         {
             return EnrollmentWriteResult.Rejected("enrollment-cancelled");
@@ -143,6 +144,7 @@ public static partial class EnrollmentPersistence
         }
     }
 
+    // решение: Если одновременно применимы обе причины, отмена занятия важнее наступления времени начала.
     private static string? ClassConflict(Class scheduled, DateTimeOffset requestTime) =>
         scheduled.IsCancelled ? "class-cancelled" : scheduled.HasStarted(requestTime.UtcDateTime) ? "class-started" : null;
 

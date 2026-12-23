@@ -2,17 +2,12 @@ using System.IdentityModel.Tokens.Jwt;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
-using System.Reflection;
+using System.Text.Json;
 using DataAccessLayer;
-using Microsoft.AspNetCore.Authorization;
-using Microsoft.AspNetCore.Mvc;
-using Microsoft.AspNetCore.Mvc.ApplicationParts;
-using Microsoft.AspNetCore.Mvc.Controllers;
-using Microsoft.AspNetCore.TestHost;
+using DataAccessLayer.Entities;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using WebApi.Auth;
-using WebApi.Controllers;
 
 namespace WebApi.Tests;
 
@@ -36,27 +31,45 @@ public class AuthLoginTests
     [TestMethod]
     public async Task LoginTokenAuthenticatesSchedule()
     {
-        using var baseFactory = new ApiApplicationFactory();
-        using var factory = baseFactory.WithWebHostBuilder(builder =>
-            builder.ConfigureTestServices(services => services.AddControllers()
-                .ConfigureApplicationPartManager(manager =>
-                    manager.FeatureProviders.Add(new ScheduleAuthenticationFeatureProvider()))));
+        using var factory = new ApiApplicationFactory();
         using var client = factory.CreateClient();
         await using var scope = factory.Services.CreateAsyncScope();
         var dbContext = scope.ServiceProvider.GetRequiredService<ClubDbContext>();
         var seededUser = await dbContext.Users.AsNoTracking().SingleAsync(user => user.Email == SeededEmail);
         Assert.AreEqual("user", seededUser.Role);
 
-        using var anonymousResponse = await client.GetAsync("/schedule");
+        var startsAt = new DateTime(2097, 9, 22, 12, 0, 0, DateTimeKind.Utc);
+        var room = new Room { Name = $"auth-{Guid.NewGuid():N}" };
+        dbContext.Rooms.Add(room);
+        await dbContext.SaveChangesAsync();
+        var scheduled = new Class
+        {
+            RoomId = room.Id, Title = "Authentication fixture", StartsAt = startsAt,
+            DurationMinutes = 60, Capacity = 8
+        };
+        dbContext.Classes.Add(scheduled);
+        await dbContext.SaveChangesAsync();
+        dbContext.Enrollments.Add(new Enrollment
+        {
+            ClassId = scheduled.Id, UserId = seededUser.Id, Seats = 2,
+            Status = "active", CreatedAt = startsAt.AddDays(-1)
+        });
+        await dbContext.SaveChangesAsync();
+        var path = $"/schedule?from=2097-09-22T12:00:00Z&to=2097-09-22T13:00:00Z&roomId={room.Id}";
+
+        using var anonymousResponse = await client.GetAsync(path);
         Assert.AreEqual(HttpStatusCode.Unauthorized, anonymousResponse.StatusCode);
         var accessToken = await LoginAsSeededUserAsync(client);
 
-        using var request = new HttpRequestMessage(HttpMethod.Get, "/schedule");
+        using var request = new HttpRequestMessage(HttpMethod.Get, path);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
         using var response = await client.SendAsync(request);
 
         Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
-        Assert.AreEqual(seededUser.Id, await response.Content.ReadFromJsonAsync<long>());
+        var body = await response.Content.ReadFromJsonAsync<JsonElement>();
+        var item = body.GetProperty("items").EnumerateArray().Single();
+        Assert.AreEqual(scheduled.Id, item.GetProperty("id").GetInt64());
+        Assert.AreEqual(2L, item.GetProperty("mySeats").GetInt64());
     }
 
     private static async Task<string> LoginAsSeededUserAsync(HttpClient client)
@@ -72,21 +85,5 @@ public class AuthLoginTests
         Assert.IsNotNull(login);
         Assert.IsFalse(string.IsNullOrWhiteSpace(login.AccessToken));
         return login.AccessToken;
-    }
-
-    private sealed class ScheduleAuthenticationFeatureProvider : IApplicationFeatureProvider<ControllerFeature>
-    {
-        public void PopulateFeature(IEnumerable<ApplicationPart> parts, ControllerFeature feature) =>
-            feature.Controllers.Add(typeof(ScheduleAuthenticationController).GetTypeInfo());
-    }
-
-    // решение: тестовый GET /schedule заменяет отсутствующий маршрут расписания, чтобы проверить штатную JWT-авторизацию и извлечение ID из токена.
-    [ApiController]
-    [Authorize]
-    [Route("schedule")]
-    public sealed class ScheduleAuthenticationController : BaseApiController
-    {
-        [HttpGet]
-        public IActionResult Get() => Ok(CurrentUserId);
     }
 }
