@@ -812,7 +812,7 @@ class SkillsTest(unittest.TestCase):
     def test_large_cycle_is_assembled_and_repaired_as_one_commit(self):
         repo = self.init_repo()
         start = repo.head()
-        self.write_graph_specs({"booking": ["schedule"], "schedule": ["booking"]}, padding=6200)
+        spec_paths = self.write_graph_specs({"booking": ["schedule"], "schedule": ["booking"]}, padding=6200)
         self.client.max_context = 20000
         seen = []
 
@@ -848,6 +848,14 @@ class SkillsTest(unittest.TestCase):
         self.assertEqual(tests.call_count, 2)
         self.assertEqual(repo.git("rev-list", "--count", f"{start}..HEAD").strip(), b"1")
         self.assertEqual(repo.git("show", "HEAD:WebApi/schedule.cs"), b"class schedule { }\n")
+        message = repo.git("log", "-1", "--format=%b").decode().splitlines()
+        for feature, spec_path in spec_paths.items():
+            identifier = fingerprint(json.loads(spec_path.read_bytes())["spec"])
+            readme_path = f"wiki/{feature}/{identifier}/README.md"
+            self.assertIn(f"AI-Spec: {feature} {identifier} {readme_path}", message)
+            readme = repo.git("show", f"HEAD:{readme_path}").decode()
+            self.assertIn(f"### GET /{feature}\n", readme)
+            self.assertIn(f"### `{feature}/works`\n", readme)
 
     def test_code_generation_commits_a_draft_with_open_questions_and_gaps(self):
         repo = self.init_repo()
@@ -1150,13 +1158,14 @@ class SkillsTest(unittest.TestCase):
         self.assertTrue(failing <= fitted["files"].keys())
         self.assertIn(helper, fitted["reference_excerpts"])
 
-    def test_legacy_receipt_survives_skill_commit_only(self):
+    def test_legacy_receipt_survives_skill_and_wiki_commit(self):
         repo = self.init_repo()
         receipt = self.cache / "receipt.json"
         atomic_write(receipt, json_bytes(repo.head()))
         atomic_write(self.root / ".ai/generate_code.py", b"# generator update\n")
-        repo.git("add", "--", ".ai/generate_code.py")
-        repo.git("commit", "--only", "-qm", "Update skill", "--", ".ai/generate_code.py")
+        atomic_write(self.root / "wiki/README.md", b"# AI-Spec\n")
+        repo.git("add", "--", ".ai/generate_code.py", "wiki/README.md")
+        repo.git("commit", "--only", "-qm", "Update skill and wiki", "--", ".ai/generate_code.py", "wiki/README.md")
         head = repo.head()
         self.assertIsNotNone(code_generation.cached_delivery(receipt, repo, head, repo.project_state(head), []))
         atomic_write(self.root / "WebApi/Program.cs", b"// changed application\n")
@@ -1202,8 +1211,10 @@ class SkillsTest(unittest.TestCase):
         test_path = "WebApi.Tests/AnalyticsTests.cs"
         sources = {host: "app.Run();\n", controller: "class AnalyticsController {}\n",
                    harness: "// fixture\n" * 400, seeder: "// seed\n" * 2100}
-        spec = {"feature": feature, "blockers": [], "spec": {"contracts": [{"name": "GET /analytics/load"}],
-                "rules": [], "scenarios": [{"id": "load"}], "gaps": [], "decisions": []}}
+        spec = {"feature": feature, "blockers": [], "spec": {"title": "Load", "summary": "Report room load",
+                "dependencies": [], "rules": [], "gaps": [], "decisions": [],
+                "contracts": [{"name": "GET /analytics/load", "inputs": [], "outcomes": ["200"], "knowledge": ["k-load"]}],
+                "scenarios": [{"id": "load", "given": [], "when": "Get load", "then": ["Totals"], "knowledge": ["k-load"]}]}}
         calls = []
 
         def snapshot(temporary, head):
@@ -1408,12 +1419,15 @@ class SkillsTest(unittest.TestCase):
         hook.write_bytes(b"#!/bin/sh\nexit 1\n")
         hook.chmod(0o755)
         repo.git("config", "core.hooksPath", str(hooks))
+        readme = "wiki/booking/spec-id/README.md"
         with self.assertRaises(SkillError):
             repo.commit(initial, {"WebApi/Program.cs": (b"// base\n", b"// change\n"),
-                                  "WebApi/New.cs": (None, b"// new\n")}, "feat: change", "cases", self.docs())
+                                  "WebApi/New.cs": (None, b"// new\n"),
+                                  readme: (None, b"# Booking\n")}, "feat: change", "cases", self.docs())
         self.assertEqual(repo.head(), initial)
         self.assertEqual((self.root / "WebApi/Program.cs").read_bytes(), b"// base\n")
         self.assertFalse((self.root / "WebApi/New.cs").exists())
+        self.assertFalse((self.root / readme).exists())
         self.assertEqual(repo.git("diff", "--cached", "--name-only").strip(), b"README.md")
 
     def test_dotnet_exit_zero_without_expected_test_is_a_failure(self):

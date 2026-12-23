@@ -15,7 +15,7 @@ from pathlib import Path, PurePosixPath
 from knowledge import features, read_knowledge
 from skill_runtime import (SLUG, STRING, CodexUsageLimit, RejectedResponse, SkillError, array, atomic_write, choice, compact,
                            fingerprint, json_bytes, obj, path_in, read_json)
-from specifications import check_spec, knowledge_hash, load_spec, select_features, spec_context
+from specifications import check_spec, knowledge_hash, load_spec, select_features, spec_context, spec_readme
 
 
 PROJECTS = {"Common", "DataAccessLayer", "WebApi", "WebApi.Tests"}
@@ -124,7 +124,7 @@ class Repository:
             changed = self.git("diff", "--name-only", "-z", "--no-renames", previous, head, "--")
         except SkillError:
             return False
-        return all(path.startswith(b".ai/") for path in changed.split(b"\0") if path)
+        return all(path.startswith((b".ai/", b"wiki/")) for path in changed.split(b"\0") if path)
 
     def check_target(self, head, names):
         self.ensure_available()
@@ -1018,7 +1018,14 @@ def deliver(client, documents, repo, specs, open_questions, head, *, prerequisit
                 paragraphs.append("Допущения по открытым вопросам\n" + "\n".join(notes))
             if manual_review:
                 paragraphs.append(manual_review)
-            paragraphs.append("\n".join(f"AI-Spec: {item['feature']} {fingerprint(item['spec'])}" for item in specs))
+            trailers = []
+            for item in specs:
+                feature = item["feature"]
+                identifier, name, content = spec_readme(feature, item["spec"])
+                if not path_in(checkout, name).is_file():
+                    patch[name] = (None, content)
+                trailers.append(f"AI-Spec: {feature} {identifier} {name}")
+            paragraphs.append("\n".join(trailers))
             kind = "wip" if manual_review else "feat"
             commit = repo.commit(head, patch, f"{kind}({group[0]}): {summary}", "\n\n".join(paragraphs), documents)
             print(f"{commit[:12]} {', '.join(group)}: {summary}")

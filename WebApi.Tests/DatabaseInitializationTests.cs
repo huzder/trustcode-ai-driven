@@ -8,6 +8,8 @@ using DataAccessLayer.Entities;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
@@ -29,6 +31,28 @@ public class DatabaseInitializationTests
         await using var db = database.CreateContext();
         await AssertMigrationsAppliedAsync(db);
         LegacySeedBaseline.AssertMatches(LegacySeedBaseline.Expected(), await LegacySeedBaseline.ReadAsync(db));
+    }
+
+    [TestMethod]
+    public async Task PrecreatedDatabaseStartsWithoutEfWarnings()
+    {
+        await using var database = new IsolatedDatabase();
+        await using var db = database.CreateContext();
+        await db.GetService<IRelationalDatabaseCreator>().CreateAsync();
+
+        using var app = database.CreateApplication();
+        using var strictApp = app.WithWebHostBuilder(builder =>
+        {
+            builder.ConfigureServices(services => services.AddDbContext<ClubDbContext>(options =>
+                options.ConfigureWarnings(warnings => warnings.Throw(
+                    CoreEventId.PossibleIncorrectRequiredNavigationWithQueryFilterInteractionWarning,
+                    RelationalEventId.CommandError))));
+        });
+        using var client = strictApp.CreateClient();
+        using var response = await client.GetAsync("/health");
+
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+        await AssertMigrationsAppliedAsync(db);
     }
 
     [TestMethod]

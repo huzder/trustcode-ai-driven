@@ -24,7 +24,5 @@ public class ClassConfiguration : IEntityTypeConfiguration<Class>
             .HasOne(x => x.Room)
             .WithMany()
             .HasForeignKey(x => x.RoomId);
-
-        builder.HasQueryFilter(x => !x.IsCancelled);
     }
 }

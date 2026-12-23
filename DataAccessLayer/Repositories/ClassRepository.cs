@@ -15,14 +15,14 @@ public class ClassRepository : GenericRepository<Class>, IClassRepository
     {
         return await _dbSet
             .Include(x => x.Enrollments)
-            .FirstOrDefaultAsync(x => x.Id == id, ct);
+            .FirstOrDefaultAsync(x => x.Id == id && !x.IsCancelled, ct);
     }
 
     public async Task<IReadOnlyList<RoomLoadTotals>> GetRoomLoadAsync(DateOnly from, DateOnly to, long? roomId,
         CancellationToken ct = default)
     {
         var start = from.ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc);
-        var classes = _dbSet.AsNoTracking().Where(x => x.StartsAt >= start);
+        var classes = _dbSet.AsNoTracking().Where(x => !x.IsCancelled && x.StartsAt >= start);
         if (to < DateOnly.MaxValue)
         {
             var end = to.AddDays(1).ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc);

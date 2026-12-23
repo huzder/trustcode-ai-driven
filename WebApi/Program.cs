@@ -8,6 +8,9 @@ using DataAccessLayer.UnitOfWork;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Migrations;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.IdentityModel.Tokens;
 using StackExchange.Redis;
 using WebApi.Auth;
@@ -93,6 +96,11 @@ using (var scope = app.Services.CreateScope())
 {
     var dbContext = scope.ServiceProvider.GetRequiredService<ClubDbContext>();
 
+    if (await dbContext.GetService<IRelationalDatabaseCreator>().ExistsAsync())
+    {
+        // решение: Подготовить таблицу истории до первого чтения Npgsql при запуске миграций.
+        await dbContext.GetService<IHistoryRepository>().CreateIfNotExistsAsync();
+    }
     await dbContext.Database.MigrateAsync();
 
     // решение: ошибка прерывает запуск, а отдельная транзакция не оставляет частичного заполнения.

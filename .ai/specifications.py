@@ -1,6 +1,7 @@
 import re
 import sys
 from concurrent.futures import as_completed
+from textwrap import indent
 
 from knowledge import feature_name, features, public_knowledge, read_knowledge, references, sorted_unique
 from skill_runtime import INTEGER, STRING, SkillError, array, choice, fingerprint, obj, validate
@@ -137,6 +138,46 @@ def load_spec(documents, feature):
         if value["version"] != 1 or value["feature"] != feature:
             raise SkillError(f"Неверная версия или идентификатор в спецификации {feature}")
     return value
+
+
+def spec_readme(feature, spec):
+    identifier = fingerprint(spec)
+    title = " ".join(spec["title"].strip().splitlines())
+    paragraphs = [f"# {title}", spec["summary"].strip(), f"AI-Spec: `{feature}` `{identifier}`"]
+
+    def bullets(heading, items):
+        rows = []
+        for item in items:
+            first, separator, rest = item.strip().partition("\n")
+            rows.append(f"- {first}{separator}{indent(rest, '  ')}")
+        if rows:
+            paragraphs.extend([heading, "\n".join(rows)])
+
+    def sources(item):
+        return "**Записи базы знаний** " + ", ".join(f"`{key}`" for key in item["knowledge"])
+
+    bullets("## Зависимости", (f"`{name}`" for name in spec["dependencies"]))
+    if spec["contracts"]:
+        paragraphs.append("## Контракты")
+        for contract in spec["contracts"]:
+            name = " ".join(contract["name"].strip().splitlines())
+            paragraphs.append(f"### {name}")
+            bullets("**Входные данные**", contract["inputs"])
+            bullets("**Результаты**", contract["outcomes"])
+            paragraphs.append(sources(contract))
+    bullets("## Правила", (f"{rule['behavior']}\n\n{sources(rule)}" for rule in spec["rules"]))
+    if spec["scenarios"]:
+        paragraphs.append("## Приёмочные сценарии")
+        for scenario in spec["scenarios"]:
+            paragraphs.append(f"### `{feature}/{scenario['id']}`")
+            bullets("**Предусловия**", scenario["given"])
+            paragraphs.append(f"**Действие**\n\n{scenario['when'].strip()}")
+            bullets("**Ожидаемый результат**", scenario["then"])
+            paragraphs.append(sources(scenario))
+    bullets("## Принятые решения", (f"`{item['open_id']}` — {item['choice']}\n\n{item['rationale']}"
+                                   for item in spec["decisions"]))
+    bullets("## Пробелы в спецификации", spec["gaps"])
+    return identifier, f"wiki/{feature}/{identifier}/README.md", ("\n\n".join(paragraphs) + "\n").encode()
 
 
 def generate_specification(client, feature, context, pertinent, signature, index, total):
