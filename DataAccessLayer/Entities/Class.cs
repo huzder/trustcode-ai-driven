@@ -21,4 +21,10 @@ public class Class : IEntity
     public Room Room { get; set; } = null!;
 
     public ICollection<Enrollment> Enrollments { get; set; } = new List<Enrollment>();
+
+    public bool HasStarted(DateTime now) => ToUtc(now) >= ToUtc(StartsAt);
+
+    private static DateTime ToUtc(DateTime moment) => moment.Kind == DateTimeKind.Unspecified
+        ? DateTime.SpecifyKind(moment, DateTimeKind.Utc)
+        : moment.ToUniversalTime();
 }

@@ -1,3 +1,4 @@
+using System.Data;
 using DataAccessLayer.Entities;
 using DataAccessLayer.Repositories;
 using Microsoft.EntityFrameworkCore;
@@ -17,10 +18,36 @@ public static class EnrollmentPersistence
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(seats);
 
+        var db = unitOfWork.DbContext;
+        await using var transaction = db.Database.CurrentTransaction is null
+            ? await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct)
+            : null;
+
+        // решение: Записываем ту же вместимость, чтобы сериализовать брони занятия;
+        // решение: транзакция с устаревшим снимком не сможет пройти проверку по старой сумме мест.
+        var hasClass = await db.Database.ExecuteSqlInterpolatedAsync(
+            $"UPDATE classes SET capacity = capacity WHERE id = {classId}", ct) != 0;
+
         var pass = await unitOfWork.Pass.FindForEnrollmentAsync(passId, userId, seats, ct);
         if (pass is null || pass.UserId != userId || pass.RemainingVisits < seats)
         {
             return null;
+        }
+
+        if (hasClass)
+        {
+            var capacity = await db.Set<Class>().IgnoreQueryFilters()
+                .Where(x => x.Id == classId)
+                .Select(x => x.Capacity)
+                .SingleAsync(ct);
+            var occupied = await db.Set<Enrollment>()
+                .Where(x => x.ClassId == classId && x.Status == "active")
+                .SumAsync(x => (long)x.Seats, ct);
+
+            if (occupied + seats > capacity)
+            {
+                throw new ClassCapacityExceededException();
+            }
         }
 
         var enrollment = new Enrollment
@@ -42,6 +69,11 @@ public static class EnrollmentPersistence
             await unitOfWork.Enrollment.CreateAsync(enrollment, ct);
             balance.CurrentValue = previousVisits - seats;
             await unitOfWork.SaveChangesAsync(ct);
+            if (transaction is not null)
+            {
+                await transaction.CommitAsync(ct);
+            }
+
             return enrollment;
         }
         catch
