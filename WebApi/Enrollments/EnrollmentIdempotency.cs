@@ -17,6 +17,7 @@ public sealed class EnrollmentIdempotency(IConnectionMultiplexer redis)
         var key = FormattableString.Invariant($"idempotency:{endpoint}:{userId}:{header}");
         var cache = redis.GetDatabase();
         var pending = new Replay<TReceipt>(classId, seats, null);
+        var pendingValue = JsonSerializer.Serialize(pending);
         while (true)
         {
             ct.ThrowIfCancellationRequested();
@@ -45,12 +46,26 @@ public sealed class EnrollmentIdempotency(IConnectionMultiplexer redis)
                     return reply(null, "idempotency-unavailable");
                 }
 
-                await Task.Delay(TimeSpan.FromMilliseconds(25), ct);
-                continue;
-            }
+                if (!saved.Retryable)
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(25), ct);
+                    continue;
+                }
 
+                // решение: После отказа обычную запись с тем же телом можно перепроверить;
+                // условная замена оставляет право записи только одному повтору.
+                var reservation = cache.CreateTransaction();
+                reservation.AddCondition(Condition.StringEqual(key, stored));
+                var reset = reservation.StringSetAsync(key, pendingValue);
+                if (!await reservation.ExecuteAsync())
+                {
+                    continue;
+                }
+
+                await reset;
+            }
             // решение: Не даём резерву истечь во время записи; после резерва отключение клиента не прерывает сохранение результата.
-            if (!await cache.StringSetAsync(key, JsonSerializer.Serialize(pending), when: When.NotExists))
+            else if (!await cache.StringSetAsync(key, pendingValue, when: When.NotExists))
             {
                 continue;
             }
@@ -80,12 +95,12 @@ public sealed class EnrollmentIdempotency(IConnectionMultiplexer redis)
             }
             else if (endpoint == WaitlistEndpoint && result is WaitlistWriteResult { Reason: { } reason })
             {
-                // решение: Ключ очереди привязан к первому обработанному телу и при бизнес-отказе; обычная запись не меняется.
+                // решение: Очередь воспроизводит исходный бизнес-отказ, как и исходную квитанцию.
                 await cache.StringSetAsync(key, JsonSerializer.Serialize(pending with { Reason = reason }));
             }
             else
             {
-                await cache.KeyDeleteAsync(key);
+                await cache.StringSetAsync(key, JsonSerializer.Serialize(pending with { Retryable = true }));
             }
 
             return result;
@@ -93,5 +108,5 @@ public sealed class EnrollmentIdempotency(IConnectionMultiplexer redis)
     }
 
     private sealed record Replay<T>(long ClassId, int Seats, T? Receipt, bool Indeterminate = false,
-        string? Reason = null) where T : class;
+        string? Reason = null, bool Retryable = false) where T : class;
 }

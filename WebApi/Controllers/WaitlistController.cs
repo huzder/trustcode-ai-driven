@@ -15,7 +15,7 @@ public sealed class WaitlistController(ISender sender) : EnrollmentOperationCont
 {
     [HttpPost]
     public Task<IActionResult> Join(
-        [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] EnrollmentWritesController.ClassSeatsBody? body,
+        [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] EnrollmentsController.ClassSeatsBody? body,
         [FromHeader(Name = "Idempotency-Key")] string? key, CancellationToken ct) =>
         WithIdempotencyAsync(key, async validKey =>
         {

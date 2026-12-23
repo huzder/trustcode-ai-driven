@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc.Filters;
 using WebApi.Controllers;
 
@@ -7,7 +8,7 @@ public sealed class MembershipWriteGateFilter(MembershipWriteGate gate) : IAsync
 {
     public async Task OnActionExecutionAsync(ActionExecutingContext context, ActionExecutionDelegate next)
     {
-        if (context.Controller is EnrollmentWritesController)
+        if (context.Controller is EnrollmentsController && HttpMethods.IsPost(context.HttpContext.Request.Method))
         {
             await gate.EnterAsync(context.HttpContext.RequestAborted);
         }

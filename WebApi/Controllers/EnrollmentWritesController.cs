@@ -13,8 +13,9 @@ namespace WebApi.Controllers;
 [Authorize]
 [EnableRateLimiting(EnrollmentRateLimit.PolicyName)]
 [Route("enrollments")]
-public sealed class EnrollmentWritesController(ISender sender) : EnrollmentOperationController
+public sealed partial class EnrollmentsController(ISender sender) : EnrollmentOperationController
 {
+    private readonly ISender _sender = sender;
     [HttpPost]
     public Task<IActionResult> Create(
         [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow), Required] ClassSeatsBody body,
@@ -22,7 +23,7 @@ public sealed class EnrollmentWritesController(ISender sender) : EnrollmentOpera
         WithIdempotencyAsync(key, async validKey =>
         {
             // решение: Для создания сохраняем модель запроса и квитанцию действующего обработчика.
-            var result = await sender.Send(new CreateEnrollment(CurrentUserId, body.ClassId, body.Seats, validKey), ct);
+            var result = await _sender.Send(new CreateEnrollment(CurrentUserId, body.ClassId, body.Seats, validKey), ct);
             return result.Receipt is { } receipt ? StatusCode(201, receipt) : Rejected(result.Reason);
         });
 
@@ -30,7 +31,7 @@ public sealed class EnrollmentWritesController(ISender sender) : EnrollmentOpera
     [HttpPost("{id}/cancel")]
     public async Task<IActionResult> Cancel(long id, CancellationToken ct)
     {
-        var result = await sender.Send(new CancelEnrollment(CurrentUserId, id), ct);
+        var result = await _sender.Send(new CancelEnrollment(CurrentUserId, id), ct);
         return result.Receipt is { } receipt
             ? Ok(new { receipt.Id, receipt.Status, receipt.RefundedVisits })
             : Rejected(result.Reason);
@@ -41,13 +42,13 @@ public sealed class EnrollmentWritesController(ISender sender) : EnrollmentOpera
         [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow), Required] SeatsBody body, CancellationToken ct)
     {
         var userId = CurrentUserId;
-        var result = await sender.Send(new ChangeEnrollmentSeats(userId, id, body.Seats), ct);
+        var result = await _sender.Send(new ChangeEnrollmentSeats(userId, id, body.Seats), ct);
         if (result.Receipt is null)
         {
             return Rejected(result.Reason);
         }
 
-        var card = await sender.Send(new GetEnrollmentCard(id, userId), ct);
+        var card = await _sender.Send(new GetEnrollmentCard(id, userId), ct);
         return card is not null ? Ok(card) : Rejected("enrollment-not-found");
     }
 

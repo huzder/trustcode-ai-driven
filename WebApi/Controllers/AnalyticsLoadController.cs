@@ -14,7 +14,7 @@ namespace WebApi.Controllers;
 // решение: Берём существующее фиксированное окно, чтобы все маршруты делили одну квоту пользователя.
 [EnableRateLimiting(EnrollmentRateLimit.PolicyName)]
 [Route("analytics/load")]
-public sealed class AnalyticsLoadController(ISender sender) : BaseApiController
+public sealed class AnalyticsController(ISender sender) : BaseApiController
 {
     [HttpGet]
     public async Task<ActionResult<AnalyticsLoadResponse>> Get([FromQuery] string? from, [FromQuery] string? to,
