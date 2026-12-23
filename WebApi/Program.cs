@@ -11,6 +11,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 using StackExchange.Redis;
 using WebApi.Auth;
+using WebApi.Classes;
 using WebApi.Enrollments;
 using WebApi.Middleware;
 
@@ -23,6 +24,8 @@ builder.Host.UseDefaultServiceProvider(options =>
 });
 
 builder.Services.AddControllers();
+builder.Services.AddDataProtection();
+builder.Services.AddSingleton<ScheduleContinuationTokens>();
 builder.Services.AddMediatR(config => config.RegisterServicesFromAssemblyContaining<GetEnrollmentCard>());
 builder.Services.AddSingleton<EnrollmentIdempotency>();
 builder.Services.AddSingleton<TimeProvider>(TimeProvider.System);

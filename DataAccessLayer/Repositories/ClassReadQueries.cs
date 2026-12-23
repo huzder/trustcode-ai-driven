@@ -15,8 +15,28 @@ public sealed record LoadItem(DateOnly Date, long RoomId, int ClassCount, long C
     public long BookedSeats => OccupiedSeats;
 }
 
+public sealed record ScheduleRoom(long Id, string Name);
+
+public sealed record SchedulePageItem(long ClassId, string Title, DateTime StartsAt, int DurationMinutes,
+    ScheduleRoom Room, int Capacity, int FreeSeats, int MySeats);
+
 public static class ClassReadQueries
 {
+    public static Task<List<SchedulePageItem>> GetSchedulePageAsync(this IUnitOfWork unitOfWork,
+        DateTime fromUtc, DateTime toUtc, long? roomId, long userId, int scanPosition, int take, CancellationToken ct)
+    {
+        var active = unitOfWork.Enrollment.Query().Where(x => x.Status == "active");
+        // решение: Позиция относится к актуальной выборке; равные времена упорядочиваем по идентификатору.
+        return InPeriod(unitOfWork.Class, fromUtc, toUtc, roomId)
+            .OrderBy(x => x.StartsAt).ThenBy(x => x.Id)
+            .Skip(scanPosition).Take(take)
+            .Select(x => new SchedulePageItem(x.Id, x.Title, x.StartsAt, x.DurationMinutes,
+                new ScheduleRoom(x.RoomId, x.Room.Name), x.Capacity,
+                (int)Math.Max(0L, (long)x.Capacity -
+                    (active.Where(e => e.ClassId == x.Id).Sum(e => (long?)e.Seats) ?? 0L)),
+                (int)(active.Where(e => e.ClassId == x.Id && e.UserId == userId).Sum(e => (long?)e.Seats) ?? 0L)))
+            .ToListAsync(ct);
+    }
     public static Task<List<ScheduleItem>> GetScheduleAsync(this IClassRepository repository,
         DateTime fromUtc, DateTime toUtc, long? roomId, CancellationToken ct) =>
         InPeriod(repository, fromUtc, toUtc, roomId).OrderBy(x => x.StartsAt).ThenBy(x => x.Id)

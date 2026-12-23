@@ -68,7 +68,7 @@ public class AuthLoginTests
         Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
         var body = await response.Content.ReadFromJsonAsync<JsonElement>();
         var item = body.GetProperty("items").EnumerateArray().Single();
-        Assert.AreEqual(scheduled.Id, item.GetProperty("id").GetInt64());
+        Assert.AreEqual(scheduled.Id, item.GetProperty("classId").GetInt64());
         Assert.AreEqual(2L, item.GetProperty("mySeats").GetInt64());
     }
 

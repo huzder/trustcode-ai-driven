@@ -16,7 +16,6 @@ public sealed class ClassReadsController(ISender sender) : BaseApiController
 {
     // решение: Для расписания используем коллекцию /classes и полуоткрытый интервал; время без смещения означает UTC.
     [HttpGet("classes")]
-    [HttpGet("schedule")]
     public async Task<IActionResult> Schedule([FromQuery] string? from, [FromQuery] string? to,
         [FromQuery] long? roomId, CancellationToken ct)
     {
