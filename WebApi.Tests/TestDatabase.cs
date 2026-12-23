@@ -1,4 +1,3 @@
-using Npgsql;
 using StackExchange.Redis;
 
 namespace WebApi.Tests;
@@ -14,7 +13,7 @@ public static class TestDatabase
     private static readonly string ServerConnectionString =
         Environment.GetEnvironmentVariable("TEST_POSTGRES") ?? DefaultServerConnectionString;
 
-    private static string? _databaseName;
+    private static PostgresRunDatabase? _database;
 
     public static string PostgresConnectionString { get; private set; } = null!;
 
@@ -26,19 +25,8 @@ public static class TestDatabase
         RedisConnectionString =
             Environment.GetEnvironmentVariable("TEST_REDIS") ?? DefaultRedisConnectionString;
 
-        _databaseName = $"club_tests_{Guid.NewGuid():N}";
-
-        await using var connection = new NpgsqlConnection(ServerConnectionString);
-        await connection.OpenAsync();
-
-        await using var command = connection.CreateCommand();
-        command.CommandText = $"CREATE DATABASE \"{_databaseName}\"";
-        await command.ExecuteNonQueryAsync();
-
-        PostgresConnectionString = new NpgsqlConnectionStringBuilder(ServerConnectionString)
-        {
-            Database = _databaseName
-        }.ConnectionString;
+        _database = await CreateRunAsync();
+        PostgresConnectionString = _database.ConnectionString;
 
         await FlushCacheAsync();
     }
@@ -56,21 +44,15 @@ public static class TestDatabase
         }
     }
 
+    internal static Task<PostgresRunDatabase> CreateRunAsync() =>
+        PostgresRunDatabase.CreateAsync(ServerConnectionString);
+
     [AssemblyCleanup]
     public static async Task CleanupAsync()
     {
-        if (_databaseName == null)
+        if (_database is not null)
         {
-            return;
+            await _database.DisposeAsync();
         }
-
-        NpgsqlConnection.ClearAllPools();
-
-        await using var connection = new NpgsqlConnection(ServerConnectionString);
-        await connection.OpenAsync();
-
-        await using var command = connection.CreateCommand();
-        command.CommandText = $"DROP DATABASE IF EXISTS \"{_databaseName}\" WITH (FORCE)";
-        await command.ExecuteNonQueryAsync();
     }
 }
