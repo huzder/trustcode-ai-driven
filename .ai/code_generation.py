@@ -45,11 +45,13 @@ SCHEMA_PROHIBITION = re.compile(r"\b(?:(?:нельзя|запрещено)\s+(?:
 
 
 class VerificationError(SkillError):
-    def __init__(self, message, diagnostic="", stage="tests", failure_count=None):
+    def __init__(self, message, diagnostic="", stage="tests", failure_count=None, failed_tests=()):
         super().__init__(message)
         self.diagnostic = diagnostic
         self.stage = stage
         self.failure_count = failure_count
+        self.failed_tests = tuple(failed_tests)
+        self.failed_methods = {method for method, _ in self.failed_tests}
 
 
 class ProposalBlocked(SkillError):
@@ -295,15 +297,19 @@ def application_source(name):
             and not {"Migrations", "Seeding"}.intersection(PurePosixPath(name).parts))
 
 
-def compiler_references(checkout, files, diagnostic):
-    members = sorted(set(re.findall(r"does not contain a definition for '([A-Za-z_]\w*)'", diagnostic)))
+def method_references(checkout, files, members):
     if not members:
         return []
-    symbols = "|".join(map(re.escape, members))
+    symbols = "|".join(map(re.escape, sorted(set(members))))
     declaration = re.compile(rf"^\s*(?:public|internal|private|protected)\s+[^\n;={{]+\b(?:{symbols})\s*\(",
                              re.MULTILINE)
     return [name for name in sorted(files) if name.endswith(".cs")
             and declaration.search(text_of(path_in(checkout, name).read_bytes()))][:8]
+
+
+def compiler_references(checkout, files, diagnostic):
+    members = re.findall(r"does not contain a definition for '([A-Za-z_]\w*)'", diagnostic)
+    return method_references(checkout, files, members)
 
 
 def diagnostic_excerpts(sources, diagnostic):
@@ -438,7 +444,8 @@ def test_diagnostic(failed, checkout):
             continue
         message = output.findtext("{*}ErrorInfo/{*}Message") or ""
         stack = output.findtext("{*}ErrorInfo/{*}StackTrace") or ""
-        if re.search(r"Assembly\s*Initializ|TestDatabase\.InitializeAsync", message + stack, re.IGNORECASE):
+        if re.search(r"Assembly\s*(?:Initializ|Cleanup)|TestDatabase\.(?:Initialize|Cleanup)Async",
+                     message + stack, re.IGNORECASE):
             return ""
         if method in failures:
             continue
@@ -482,7 +489,7 @@ def verify(checkout, results, methods):
                       "--results-directory", str(results)], checkout, env=env, timeout=360)
     log = (result.stdout + result.stderr).decode(errors="replace")
     passed, failed = read_test_reports(results)
-    if result.returncode:
+    if result.returncode or failed:
         compile_errors = sorted(set(re.findall(r"(?m)^.*\berror CS\d+:.*$", log)))
         if compile_errors:
             diagnostic = "\n".join(compile_errors).replace(f"{checkout.resolve()}/", "")[:3500]
@@ -493,9 +500,12 @@ def verify(checkout, results, methods):
         else:
             diagnostic = ""
         details = diagnostic + "\n\n" if diagnostic else ""
+        failed_methods = {method for method, item in failed if item.get("outcome") == "Failed"}
+        confirmed_failures = failed if (diagnostic and not compile_errors and set(methods) <= passed | failed_methods
+                                        and all(item.get("outcome") == "Failed" for _, item in failed)) else ()
         raise VerificationError(f"dotnet test завершился с кодом {result.returncode}.\n{details}{log[-4500:].strip()}",
                                 diagnostic, stage="compile" if compile_errors else "tests",
-                                failure_count=len(failed) if failed else None)
+                                failure_count=len(failed) if failed else None, failed_tests=confirmed_failures)
     if missing := set(methods) - passed:
         raise VerificationError("В результатах dotnet test не найдены успешные приёмочные тесты: " + ", ".join(sorted(missing)),
                                 "Проверьте тестовые атрибуты и полные имена методов: " + ", ".join(sorted(missing)))
@@ -549,6 +559,7 @@ class DeliveryResult:
     head: str
     paths: set
     methods: set
+    failed_methods: set
 
 
 class ImplementationRequest:
@@ -870,16 +881,20 @@ def repair_proposals(client, checkout, files, proposals, prerequisites, changes,
         reply, patch = request.ask(sources, {**extra, "context_complete": follow_up == 1},
                                    "уточнение исходников для исправления", require_test_changes=False,
                                    requested=selected, diagnostic_lines=excerpts, pinned=pinned)
-    if testing and reply["status"] == "need_context":
+    if testing and reply["status"] in ("need_context", "blocked"):
         requested = set(reply["read"])
-        omitted_tests = requested.intersection(failing_tests, sources)
-        if omitted_tests:
+        restored = requested.intersection(failing_tests, sources)
+        if reply["status"] == "blocked":
+            members = re.findall(r"\b[A-Z][A-Za-z0-9_]*\b", reply["summary"])
+            candidates = {name for name in available - request.last_full_sources if application_source(name)}
+            requested = restored = set(method_references(checkout, candidates, members))
+        if restored:
             additional = {name: text_of(path_in(checkout, name).read_bytes())
                           for name in sorted(requested - sources.keys())}
             reply, patch = request.ask(
                 {**sources, **additional}, {**extra, "context_complete": True, "restored_paths": sorted(requested)},
                 "восстановление исходников для исправления", require_test_changes=False,
-                requested=requested, diagnostic_lines=excerpts, pinned={*pinned, *omitted_tests},
+                requested=requested, diagnostic_lines=excerpts, pinned={*pinned, *restored},
             )
     assumptions = {item["issue"]: item for item in [*owner.reply["assumptions"], *reply["assumptions"]]}
     reply = {**reply, "assumptions": list(assumptions.values())}
@@ -890,8 +905,12 @@ def repair_proposals(client, checkout, files, proposals, prerequisites, changes,
     return [replacement if proposal is owner else proposal for proposal in proposals]
 
 
-def deliver(client, documents, repo, specs, open_questions, head, *, prerequisites=(), prepared=None, prior_methods=()):
+def deliver(client, documents, repo, specs, open_questions, head, *, prerequisites=(), prepared=None, prior_methods=(),
+            known_failures=()):
     group = [item["feature"] for item in specs]
+    prior_methods = set(prior_methods)
+    known_failures = set(known_failures)
+    prior_passed = prior_methods - known_failures
     with tempfile.TemporaryDirectory(prefix="fitness-ai-") as folder:
         temporary = Path(folder)
         checkout, files = repo.snapshot(temporary, head)
@@ -914,88 +933,145 @@ def deliver(client, documents, repo, specs, open_questions, head, *, prerequisit
         repaired = set()
         repairs_by_stage = Counter()
         previous_test_failures = None
+        draft = None
+        repair_error = None
         attempt = 0
         while True:
             if changes:
                 repo.check_target(head, sorted(changes))
-            coverage = [item for proposal in proposals for item in proposal.reply["coverage"]]
-            methods = list(dict.fromkeys(item["method"] for item in coverage))
-            all_methods = [*methods, *sorted(set(prior_methods) - set(methods))]
+            methods = {item["method"] for proposal in proposals for item in proposal.reply["coverage"]}
             print(f"{', '.join(group)}: запуск приёмочных тестов через dotnet test.", file=sys.stderr)
             try:
-                verify(checkout, temporary / f"results-{attempt}", all_methods)
-                break
+                verify(checkout, temporary / f"results-{attempt}", sorted(methods | prior_methods))
             except VerificationError as error:
-                diagnostic = error.diagnostic.replace(f"{checkout.resolve()}/", "").replace(f"{checkout}/", "").strip()
+                failed_methods = error.failed_methods
+                unexpected = failed_methods - (known_failures - methods)
+                if failed_methods and not unexpected:
+                    draft = None
+                    break
+                failing_tests = [(method, item) for method, item in error.failed_tests if method in unexpected]
+                diagnostic = (test_diagnostic(failing_tests, checkout) if failed_methods - unexpected else error.diagnostic)
+                diagnostic = diagnostic.replace(f"{checkout.resolve()}/", "").replace(f"{checkout}/", "").strip()
+                if unexpected and unexpected <= methods - prior_passed:
+                    draft = (proposals, changes.copy(), failed_methods, diagnostic)
                 failure = (error.stage, diagnostic)
                 limit = 2 if error.stage == "compile" else max(2, len(proposals) + 1)
                 final_test_attempt = False
                 if error.stage == "tests":
                     repairs_by_stage["compile"] = 0
+                    failure_count = len(failing_tests) or error.failure_count
                     final_test_attempt = (repairs_by_stage["tests"] == limit and previous_test_failures is not None
-                                          and error.failure_count is not None and error.failure_count < previous_test_failures)
-                    previous_test_failures = error.failure_count
+                                          and failure_count is not None and failure_count < previous_test_failures)
+                    previous_test_failures = failure_count
                 if (repairs_by_stage[error.stage] >= limit and not final_test_attempt) or not diagnostic or failure in repaired:
-                    raise
+                    if draft is None:
+                        raise
+                    break
                 repaired.add(failure)
                 repairs_by_stage[error.stage] += 1
-                proposals = repair_proposals(client, checkout, files, proposals, prerequisites, changes, diagnostic,
-                                             stage=error.stage, preserve_schema=repo.preserve_schema,
-                                             inspect_definitions=error.stage == "compile" and repairs_by_stage["compile"] > 1,
-                                             final_test_attempt=final_test_attempt)
+                try:
+                    proposals = repair_proposals(client, checkout, files, proposals, prerequisites, changes, diagnostic,
+                                                 stage=error.stage, preserve_schema=repo.preserve_schema,
+                                                 inspect_definitions=error.stage == "compile" and repairs_by_stage["compile"] > 1,
+                                                 final_test_attempt=final_test_attempt)
+                except SkillError as error:
+                    if draft is None:
+                        raise
+                    repair_error = str(error)
+                    break
                 attempt += 1
+            else:
+                draft = None
+                failed_methods = set()
+                break
 
+        if draft is not None:
+            proposals, changes, failed_methods, diagnostic = draft
+        coverage = [item for proposal in proposals for item in proposal.reply["coverage"]]
+        methods = {item["method"] for item in coverage}
         paths = {item["path"] for item in coverage} | changes.keys()
         paths.update(name for proposal in proposals for name in proposal.paths)
         paths.update(name for name in files if name.endswith(".csproj"))
         patch = {name: edit for name, edit in changes.items() if edit[0] != edit[1]}
         notes = [f"{item['issue']} — {item['choice']} ({item['rationale']})"
                  for proposal in proposals for item in proposal.reply["assumptions"]]
+        manual_tests = [f"{item['case']} — {item['method']}" for item in coverage if item["method"] in failed_methods]
+        manual_review = "Красные тесты для ручной проверки\n" + "\n".join(manual_tests) if manual_tests else ""
         if not patch:
             if repo.head() != head:
                 raise SkillError("HEAD изменился во время проверки. Запустите скилл снова.")
             documents.ensure_current()
-            print(f"{', '.join(group)}: код и приёмочные сценарии уже есть, тесты прошли.")
+            if not manual_review:
+                print(f"{', '.join(group)}: код и приёмочные сценарии уже есть, тесты прошли.")
             if notes:
                 print("Допущения по открытым вопросам\n" + "\n".join(notes))
-            return DeliveryResult(head, paths, set(methods))
-        summary = ("Реализовать " + ", ".join(group) if len(proposals) > 1
-                   else " ".join(proposals[0].reply["summary"].split()))[:150]
-        decisions = [f"{item['feature']}/{decision['open_id']} — {decision['choice']} ({decision['rationale']})"
-                     for item in specs for decision in item["spec"]["decisions"]]
-        paragraphs = ["Приёмочные сценарии: " + ", ".join(sorted(scenario_ids(specs)))]
-        if decisions:
-            paragraphs.append("Принятые решения\n" + "\n".join(decisions))
-        if notes:
-            paragraphs.append("Допущения по открытым вопросам\n" + "\n".join(notes))
-        paragraphs.append("\n".join(f"AI-Spec: {item['feature']} {fingerprint(item['spec'])}" for item in specs))
-        body = "\n\n".join(paragraphs)
-        commit = repo.commit(head, patch, f"feat({group[0]}): {summary}", body, documents)
-        print(f"{commit[:12]} {', '.join(group)}: {summary}")
-        return DeliveryResult(commit, paths, set(methods))
+            commit = head
+        else:
+            summary = ("Реализовать " + ", ".join(group) if len(proposals) > 1
+                       else " ".join(proposals[0].reply["summary"].split()))[:150]
+            decisions = [f"{item['feature']}/{decision['open_id']} — {decision['choice']} ({decision['rationale']})"
+                         for item in specs for decision in item["spec"]["decisions"]]
+            paragraphs = ["Приёмочные сценарии: " + ", ".join(sorted(scenario_ids(specs)))]
+            if decisions:
+                paragraphs.append("Принятые решения\n" + "\n".join(decisions))
+            if notes:
+                paragraphs.append("Допущения по открытым вопросам\n" + "\n".join(notes))
+            if manual_review:
+                paragraphs.append(manual_review)
+            paragraphs.append("\n".join(f"AI-Spec: {item['feature']} {fingerprint(item['spec'])}" for item in specs))
+            kind = "wip" if manual_review else "feat"
+            commit = repo.commit(head, patch, f"{kind}({group[0]}): {summary}", "\n\n".join(paragraphs), documents)
+            print(f"{commit[:12]} {', '.join(group)}: {summary}")
+        if manual_review:
+            print(manual_review + "\n" + diagnostic, file=sys.stderr)
+            if repair_error:
+                print(f"Автоматическое исправление остановилось. {repair_error}", file=sys.stderr)
+        return DeliveryResult(commit, paths, methods, failed_methods)
+
+
+def matching_sources(value, state):
+    return (isinstance(value, dict) and isinstance(value.get("sources"), dict)
+            and all(state.get(name) == blob for name, blob in value["sources"].items()))
 
 
 def cached_delivery(receipt, repo, head, state, prerequisites):
     value = read_json(receipt)
     if isinstance(value, str):
         return value if not prerequisites and repo.same_application(value, head) else None
-    if (isinstance(value, dict) and value.get("prerequisites") == fingerprint(prerequisites)
-            and isinstance(value.get("sources"), dict) and isinstance(value.get("methods"), list)
-            and all(state.get(name) == blob for name, blob in value["sources"].items())):
+    if (matching_sources(value, state) and value.get("prerequisites") == fingerprint(prerequisites)
+            and isinstance(value.get("methods"), list)):
         return value
     return None
+
+
+def cached_failures(cache, state):
+    methods = set()
+    for receipt in (cache / "receipts").glob("code-*.json"):
+        try:
+            value = read_json(receipt)
+        except (SkillError, OSError):
+            continue
+        if (isinstance(value, dict) and isinstance(value.get("failed_methods"), list)
+                and isinstance(value.get("methods"), list) and matching_sources(value, state)):
+            methods.update(method for method in value["failed_methods"]
+                           if isinstance(method, str) and method in value["methods"])
+    return methods
 
 
 def completed_methods(completed):
     return {method for value in completed.values() if isinstance(value, dict) for method in value["methods"]}
 
 
-def save_completed(completed, head, state):
+def save_completed(completed, head, state, failed_methods):
     for receipt, value in completed.items():
         if isinstance(value, str):
             updated = head
         else:
             updated = {**value, "head": head, "sources": {name: state.get(name) for name in value["sources"]}}
+            if pending := failed_methods.intersection(value["methods"]):
+                updated["failed_methods"] = sorted(pending)
+            else:
+                updated.pop("failed_methods", None)
         if read_json(receipt) != updated:
             atomic_write(receipt, json_bytes(updated))
         completed[receipt] = updated
@@ -1060,6 +1136,7 @@ def run_code(client, documents, source, args):
         head = repo.head()
         state = repo.project_state(head)
         completed = {}
+        known_failures = cached_failures(client.cache, state)
         generator = client.signature("generate_code", DELIVERY)
         dependencies = {feature: specs[feature]["spec"]["dependencies"] for feature in selected & available}
         workers = min(getattr(args, "jobs", 1), len(dependencies))
@@ -1079,7 +1156,12 @@ def run_code(client, documents, source, args):
                     cached = None if client.refresh else cached_delivery(receipt, repo, head, state, prerequisites)
                     if cached is not None:
                         completed[receipt] = cached
-                        print(f"{', '.join(group)}: результат из кэша.")
+                        pending = known_failures.intersection(cached["methods"]) if isinstance(cached, dict) else set()
+                        if pending:
+                            print(f"{', '.join(group)}: черновик из кэша, красные тесты для ручной проверки.\n"
+                                  + "\n".join(sorted(pending)))
+                        else:
+                            print(f"{', '.join(group)}: результат из кэша.")
                     else:
                         jobs[group] = (delivery, open_questions, prerequisites, receipt)
 
@@ -1095,7 +1177,8 @@ def run_code(client, documents, source, args):
                     try:
                         proposal = prepared[group].result() if group in prepared else None
                         result = deliver(client, documents, repo, delivery, open_questions, head, prerequisites=prerequisites,
-                                         prepared=proposal, prior_methods=completed_methods(completed))
+                                         prepared=proposal, prior_methods=completed_methods(completed),
+                                         known_failures=known_failures)
                     except (SkillError, OSError) as error:
                         if repo.head() != head:
                             raise SkillError("HEAD изменился во время генерации. Запустите скилл снова.") from error
@@ -1112,7 +1195,8 @@ def run_code(client, documents, source, args):
                     completed[receipt] = {"head": head, "prerequisites": fingerprint(prerequisites),
                                           "sources": {name: state.get(name) for name in sorted(result.paths)},
                                           "methods": sorted(result.methods)}
-                    save_completed(completed, head, state)
+                    known_failures = result.failed_methods
+                    save_completed(completed, head, state, known_failures)
 
         if any(isinstance(value, dict) and value.get("head") != head for value in completed.values()):
             if not shutil.which("dotnet"):
@@ -1120,11 +1204,17 @@ def run_code(client, documents, source, args):
             with tempfile.TemporaryDirectory(prefix="fitness-ai-tests-") as folder:
                 checkout, _ = repo.snapshot(Path(folder), head)
                 print("Проверка результатов из кэша на текущем HEAD.", file=sys.stderr)
-                verify(checkout, Path(folder) / "results", sorted(completed_methods(completed)))
+                observed_failures = set()
+                try:
+                    verify(checkout, Path(folder) / "results", sorted(completed_methods(completed)))
+                except VerificationError as error:
+                    observed_failures = error.failed_methods
+                    if not observed_failures or observed_failures - known_failures:
+                        raise
                 if repo.head() != head:
                     raise SkillError("HEAD изменился во время проверки. Запустите скилл снова.")
                 documents.ensure_current()
-                save_completed(completed, head, state)
+                save_completed(completed, head, state, observed_failures)
         if repo.head() != head:
             raise SkillError("HEAD изменился во время генерации. Запустите скилл снова.")
     if failures:

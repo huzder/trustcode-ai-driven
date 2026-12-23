@@ -728,6 +728,64 @@ class SkillsTest(unittest.TestCase):
         self.assertEqual(repo.git("rev-list", "--count", f"{start}..HEAD").strip(), b"5")
         self.assertEqual(repo.git("diff", "--cached", "--name-only").strip(), b"README.md")
 
+    def test_pipeline_preserves_last_runnable_draft_and_continues(self):
+        repo = self.init_repo()
+        self.write_graph_specs({"booking": [], "schedule": ["booking"], "unrelated": []})
+        red_method = "WebApi.Tests.booking.Works"
+        real_command = code_generation.command
+
+        def model(body, *, report_usage=None):
+            data = json.loads(json.loads(body)["input"][1]["content"])
+            feature = data["specifications"][0]["feature"]
+            if not data.get("repair_in_place"):
+                return self.graph_proposal(feature, data)
+            self.assertEqual(feature, "booking")
+            if "error CS1002" in data["diagnostic"]:
+                return {"status": "blocked", "summary": "The booking contract needs clarification.", "read": [],
+                        "edits": [], "coverage": [], "assumptions": []}
+            return {"status": "implement", "summary": "Attempt to fix booking", "read": [], "assumptions": [],
+                    "coverage": data["coverage"], "edits": [{"op": "replace", "path": "WebApi/booking.cs",
+                                                             "before": "class booking {}", "after": "BROKEN"}]}
+
+        def command(args, directory, **options):
+            if Path(args[0]).name != "dotnet":
+                return real_command(args, directory, **options)
+            booking = directory / "WebApi/booking.cs"
+            if booking.is_file() and "BROKEN" in booking.read_text():
+                return subprocess.CompletedProcess(args, 1, b"WebApi/booking.cs(1,1): error CS1002: ; expected", b"")
+            reports = Path(args[-1])
+            reports.mkdir()
+            entries = []
+            tests = sorted((directory / "WebApi.Tests").glob("*.cs"))
+            for test in tests:
+                name = test.stem
+                outcome = "Failed" if name == "booking" else "Passed"
+                detail = ("<Output><ErrorInfo><Message>Expected: 2. Actual: 0.</Message></ErrorInfo></Output>"
+                          if outcome == "Failed" else "")
+                entries.append(f'<UnitTest id="{name}"><TestMethod className="WebApi.Tests.{name}" name="Works"/></UnitTest>'
+                               f'<UnitTestResult testId="{name}" outcome="{outcome}">{detail}</UnitTestResult>')
+            (reports / "results.trx").write_text("<TestRun>" + "".join(entries) + "</TestRun>", encoding="utf-8")
+            return subprocess.CompletedProcess(args, int(any(test.stem == "booking" for test in tests)), b"", b"")
+
+        with patch.object(Responses, "request", side_effect=model) as api, patch.object(code_generation, "command", command), \
+                patch.object(code_generation.shutil, "which", return_value="/fake/dotnet"), \
+                redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr:
+            run_code(self.client, self.docs(), ("inline", "schedule"), self.args)
+            self.assertEqual(api.call_count, 4)
+            run_code(self.client, self.docs(), ("inline", "schedule"), self.args)
+            self.assertEqual(api.call_count, 4)
+            run_code(self.client, self.docs(), ("inline", "unrelated"), self.args)
+            self.assertEqual(api.call_count, 5)
+
+        self.assertIn("Expected: 2. Actual: 0.", stderr.getvalue())
+        self.assertIn("черновик из кэша", stdout.getvalue())
+        self.assertIn(red_method, stdout.getvalue())
+        self.assertEqual(repo.git("show", "HEAD:WebApi/booking.cs"), b"class booking {}\n")
+        self.assertIn(b"Works()", repo.git("show", "HEAD:WebApi.Tests/booking.cs"))
+        self.assertIn(b"wip(booking)", repo.git("log", "-3", "--format=%s"))
+        self.assertIn(red_method.encode(), repo.git("show", "-s", "--format=%b", "HEAD~2"))
+        self.assertEqual(repo.git("diff", "--cached", "--name-only").strip(), b"README.md")
+
     def test_code_graph_regenerates_unmergeable_proposal_against_new_head(self):
         repo = self.init_repo()
         self.write_graph_specs({"booking": [], "schedule": []})
@@ -1208,6 +1266,48 @@ class SkillsTest(unittest.TestCase):
         diagnostic = "WebApi.Tests/BookingTests.cs(1,1): error CS1061: 'DbSet' does not contain a definition for 'OnlyBookings'."
         self.assertEqual(code_generation.compiler_references(self.root, {caller, definition}, diagnostic), [definition])
 
+    def test_blocked_test_repair_loads_implementation_named_in_reply(self):
+        handler = "WebApi/Enrollments/CancelBookingHandler.cs"
+        definition = "DataAccessLayer/UnitOfWork/ClassCancellationPersistence.cs"
+        test = "WebApi.Tests/BookingTests.cs"
+        sources = {
+            handler: "public Task<int> Handle() => unitOfWork.CancelBookingAsync();\n",
+            definition: "public static Task<int> CancelBookingAsync(this IUnitOfWork unitOfWork)\n"
+                        + "    => Task.FromResult(0);\n" + "// Existing persistence logic\n" * 240,
+            test: "public void Works() { Assert.AreEqual(2, receipt.RefundedVisits); }\n",
+        }
+        for name, body in sources.items():
+            atomic_write(self.root / name, body.encode())
+        spec = json.loads(self.write_graph_specs({"booking": []})["booking"].read_bytes())
+        coverage = [{"case": "booking/works", "path": test, "method": "BookingTests.Works"}]
+        proposal = code_generation.Proposal([spec], {}, {"coverage": coverage, "assumptions": []},
+                                            set(), {handler, test})
+        self.client.max_context = 24000
+        changes = {}
+        requests = []
+
+        def model(body, *, report_usage=None):
+            context = json.loads(json.loads(body)["input"][1]["content"])
+            requests.append(context)
+            if len(requests) == 1:
+                self.assertIn(handler, context["files"])
+                self.assertNotIn(definition, context["files"])
+                return {"status": "blocked", "summary": "The implementation of CancelBookingAsync is missing.",
+                        "read": [], "edits": [], "coverage": [], "assumptions": []}
+            self.assertEqual(context["restored_paths"], [definition])
+            self.assertEqual(context["files"][definition], sources[definition])
+            self.assertIn(test, context["files"])
+            return {"status": "implement", "summary": "Fix the expected refund", "read": [], "coverage": coverage,
+                    "assumptions": [], "edits": [{"op": "replace", "path": test,
+                                                  "before": "AreEqual(2,", "after": "AreEqual(0,"}]}
+
+        diagnostic = f"BookingTests.Works: {test}:line 1 Expected:<2>. Actual:<0>."
+        with patch.object(Responses, "request", side_effect=model):
+            code_generation.repair_proposals(self.client, self.root, sources, [proposal], [], changes,
+                                             diagnostic, stage="tests")
+        self.assertEqual(len(requests), 2)
+        self.assertIn(b"AreEqual(0,", changes[test][1])
+
     def test_test_repair_includes_failure_lines_and_can_request_more_context(self):
         controller = "WebApi/Controllers/BookingController.cs"
         test = "WebApi.Tests/BookingTests.cs"
@@ -1339,6 +1439,10 @@ class SkillsTest(unittest.TestCase):
                 patch.object(code_generation, "command", return_value=output):
             with self.assertRaises(VerificationError) as failure:
                 verify(self.root, reports, ["WebApi.Tests.MembershipTests.Reserve"])
+            with self.assertRaises(VerificationError) as incomplete:
+                verify(self.root, reports, ["WebApi.Tests.MembershipTests.Reserve", "WebApi.Tests.MembershipTests.Missing"])
+        self.assertEqual(failure.exception.failed_methods, {"WebApi.Tests.MembershipTests.Reserve"})
+        self.assertEqual(incomplete.exception.failed_methods, set())
         self.assertIn("Expected: Conflict. Actual: InternalServerError.", failure.exception.diagnostic)
         self.assertIn("40001: could not serialize access", failure.exception.diagnostic)
         self.assertIn("WebApi.Tests/MembershipTests.cs:line 82", failure.exception.diagnostic)
