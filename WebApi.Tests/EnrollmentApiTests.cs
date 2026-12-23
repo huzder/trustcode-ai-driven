@@ -559,9 +559,8 @@ public sealed class EnrollmentApiTests
             $"/analytics/load?from=2026-09-22&to=2026-09-22&roomId={f.RoomId}", admin: true);
         Assert.AreEqual(HttpStatusCode.OK, result.Status, result.Text);
         var item = result.Json.GetProperty("items").EnumerateArray().Single();
-        Assert.IsTrue(item.TryGetProperty("bookedSeats", out var booked), result.Text);
-        Assert.AreEqual(bookedSeats, booked.GetInt32());
-        Assert.AreEqual(bookedSeats, Int(item, "occupiedSeats"));
+        Shape(item, "date", "room", "classesCount", "totalCapacity", "bookedSeats");
+        Assert.AreEqual(bookedSeats, Int(item, "bookedSeats"));
     }
 
     private static void Problem(Reply reply, HttpStatusCode status, string? reason = null)

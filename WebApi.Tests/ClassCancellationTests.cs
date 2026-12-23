@@ -237,10 +237,12 @@ public sealed partial class MembershipTests
     [TestMethod]
     public async Task AnalyticsExcludesCancelledClassesBeforeAggregation()
     {
-        using var f = await Fixture.CreateAsync(BeforeCancellationStart, 5);
-        using var scope = f.Factory.Services.CreateScope();
-        var db = scope.ServiceProvider.GetRequiredService<ClubDbContext>();
-        var rooms = await CreateReadRoomsAsync(db, 3);
+        await using var f = await AnalyticsFixture.CreateAsync(BeforeCancellationStart);
+        await using var db = f.CreateContext();
+        var rooms = await db.Rooms.AsNoTracking().OrderBy(x => x.Id).ToArrayAsync();
+        var owner = await AddAnalyticsUserAsync(db);
+        var other = await AddAnalyticsUserAsync(db);
+        var admin = await AddAnalyticsUserAsync(db, "admin");
         var supported = NewReadClass(rooms[1].Id, ReadDay.AddHours(10), 8);
         var cancelled = NewReadClass(rooms[1].Id, ReadDay.AddHours(11), 10);
         var emptyAfterCancellation = NewReadClass(rooms[2].Id, ReadDay.AddHours(12), 10);
@@ -249,29 +251,27 @@ public sealed partial class MembershipTests
         var outside = NewReadClass(rooms[1].Id, ReadDay.AddDays(2), 20);
         db.Classes.AddRange(outside, nextDay, emptyAfterCancellation, cancelled, supported, earlyRoom);
         await db.SaveChangesAsync();
-        db.Enrollments.AddRange(ReadFixtureBooking(supported.Id, f.UserId, 2, "active"),
-            ReadFixtureBooking(supported.Id, f.OtherUser.Id, 3, "cancelled"),
-            ReadFixtureBooking(cancelled.Id, f.UserId, 4, "active"));
+        db.Enrollments.AddRange(ReadFixtureBooking(supported.Id, owner.Id, 2, "active"),
+            ReadFixtureBooking(supported.Id, other.Id, 3, "cancelled"),
+            ReadFixtureBooking(cancelled.Id, owner.Id, 4, "active"));
         await db.SaveChangesAsync();
-        Assert.IsTrue(await ClubCancelAsync(f, cancelled.Id));
-        Assert.IsTrue(await ClubCancelAsync(f, emptyAfterCancellation.Id));
+        Assert.IsTrue(await ClubCancelAsync(f.Factory.Services, cancelled.Id));
+        Assert.IsTrue(await ClubCancelAsync(f.Factory.Services, emptyAfterCancellation.Id));
+        Assert.IsTrue(await db.Enrollments.AnyAsync(x => x.ClassId == cancelled.Id && x.UserId == owner.Id &&
+            x.Status == "active" && x.Seats == 4));
 
-        var admin = await db.Users.AsNoTracking().FirstAsync(x => x.Role == "admin");
         using var adminClient = f.Authenticate(admin);
         const string path = "/analytics/load?from=2096-09-22&to=2096-09-23";
-        using var response = await adminClient.GetAsync(path);
-        var items = (await ReadAsync(response, HttpStatusCode.OK)).GetProperty("items").EnumerateArray().ToArray();
-        var keys = items.Select(x => (x.GetProperty("date").GetString(), x.GetProperty("roomId").GetInt64())).ToArray();
-        CollectionAssert.AreEqual(new[] { ("2096-09-22", rooms[0].Id), ("2096-09-22", rooms[1].Id), ("2096-09-23", rooms[1].Id) }, keys);
-        Assert.AreEqual(1, items[1].GetProperty("classCount").GetInt32());
-        Assert.AreEqual(8L, items[1].GetProperty("capacity").GetInt64());
-        Assert.AreEqual(2L, items[1].GetProperty("occupiedSeats").GetInt64());
-        Assert.AreEqual(0L, items[0].GetProperty("occupiedSeats").GetInt64());
-        using var empty = await adminClient.GetAsync($"{path}&roomId=-1");
-        Assert.AreEqual(0, (await ReadAsync(empty, HttpStatusCode.OK)).GetProperty("items").GetArrayLength());
+        var items = await ReadAnalyticsAsync(adminClient, path);
+        Assert.AreEqual(3, items.Length);
+        AssertAnalyticsItem(items[0], "2096-09-22", rooms[0].Id, rooms[0].Name, 1, 6, 0);
+        AssertAnalyticsItem(items[1], "2096-09-22", rooms[1].Id, rooms[1].Name, 1, 8, 2);
+        AssertAnalyticsItem(items[2], "2096-09-23", rooms[1].Id, rooms[1].Name, 1, 5, 0);
+        Assert.AreEqual(0, (await ReadAnalyticsAsync(adminClient, $"{path}&roomId=-1")).Length);
         using var invalid = await adminClient.GetAsync("/analytics/load?from=2096-09-22T00:00:00Z&to=2096-09-23");
         Assert.AreEqual(HttpStatusCode.BadRequest, invalid.StatusCode);
-        using var forbidden = await f.Client.GetAsync(path);
+        using var member = f.Authenticate(owner);
+        using var forbidden = await member.GetAsync(path);
         Assert.AreEqual(HttpStatusCode.Forbidden, forbidden.StatusCode);
         using var anonymous = f.Factory.CreateClient();
         using var unauthorized = await anonymous.GetAsync(path);
@@ -297,10 +297,13 @@ public sealed partial class MembershipTests
         await f.AssertStateAsync(0, 2, 3, 2);
     }
 
-    private static async Task<bool> ClubCancelAsync(Fixture f, long classId)
+    private static Task<bool> ClubCancelAsync(Fixture f, long classId) =>
+        ClubCancelAsync(f.Factory.Services, classId);
+
+    private static async Task<bool> ClubCancelAsync(IServiceProvider services, long classId)
     {
         // решение: Фикстура вызывает операцию клуба напрямую вместо неописанного административного маршрута.
-        using var scope = f.Factory.Services.CreateScope();
+        using var scope = services.CreateScope();
         return await scope.ServiceProvider.GetRequiredService<IUnitOfWork>().CancelClassAsync(classId);
     }
 
